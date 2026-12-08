@@ -1,0 +1,79 @@
+"""Centralized configuration for market hours, strategy thresholds, and risk rules."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from datetime import time
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from dotenv import load_dotenv
+
+IST = ZoneInfo("Asia/Kolkata")
+
+# Market scope: Indian Equities (NSE) ONLY. Read-only analysis; NEVER place orders.
+EXCHANGE = "NSE"
+MARKET_OPEN_TIME = time(9, 15)
+ORB_END_TIME = time(9, 30)       # 15-minute Opening Range: 09:15, 09:20, 09:25 bars
+SIGNAL_CUTOFF_TIME = time(15, 15)  # Stop generating new intraday signals at 15:15 IST
+MARKET_CLOSE_TIME = time(15, 30)
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Runtime settings for NSE Intraday AI Helper."""
+
+    # Paths
+    watchlist_path: Path = Path("data/watchlist_today.json")
+    sources_path: Path = Path("config/sources.json")
+    knowledge_base_path: Path = Path("knowledge_base.md")
+    signals_db_path: Path = Path("data/signals.db")
+    dedup_cache_path: Path = Path("data/alerted_today.json")
+    token_cache_path: Path = Path("data/shoonya_token.json")
+
+    # Strategy parameters (5-minute candles)
+    timeframe: str = "5m"
+    strategy_mode: str = "strict"  # "strict" (ORB only) or "balanced" (ORB or VWAP+EMA trend)
+    orb_minutes: int = 15
+    volume_lookback: int = 20
+    volume_spike_multiplier: float = 1.5
+    balanced_volume_multiplier: float = 1.2
+    atr_period: int = 14
+    ema_period: int = 20
+    required_premarket_sentiment: str = "BULLISH"
+
+    # Risk parameters (1.5x ATR Stop-Loss, 1:2 Risk-Reward)
+    atr_sl_multiplier: float = 1.5
+    risk_reward_ratio: float = 2.0
+    tick_size: float = 0.05
+    max_alerts_per_stock_per_day: int = 1
+    stock_stale_minutes: int = 60
+    min_stock_price: float = 0.0
+    max_stock_price: float = 0.0
+    max_capital_per_trade: float = 2000.0
+    intraday_leverage: float = 5.0
+
+    # Market hours (IST)
+    market_open: time = MARKET_OPEN_TIME
+    orb_end: time = ORB_END_TIME
+    signal_cutoff: time = SIGNAL_CUTOFF_TIME
+    market_close: time = MARKET_CLOSE_TIME
+
+    @classmethod
+    def from_env(cls, env_path: str | Path | None = None) -> "Settings":
+        """Load optional path/parameter overrides from environment."""
+        load_dotenv(dotenv_path=env_path, override=False)
+        return cls(
+            watchlist_path=Path(os.getenv("WATCHLIST_PATH", "data/watchlist_today.json")),
+            sources_path=Path(os.getenv("SOURCES_PATH", "config/sources.json")),
+            knowledge_base_path=Path(os.getenv("KNOWLEDGE_BASE_PATH", "knowledge_base.md")),
+            signals_db_path=Path(os.getenv("SIGNALS_DB_PATH", "data/signals.db")),
+            dedup_cache_path=Path(os.getenv("DEDUP_CACHE_PATH", "data/alerted_today.json")),
+            token_cache_path=Path(os.getenv("SHOONYA_TOKEN_CACHE", "data/shoonya_token.json")),
+            min_stock_price=float(os.getenv("MIN_STOCK_PRICE", "0")),
+            stock_stale_minutes=int(os.getenv("STOCK_STALE_MINUTES", "60")),
+            max_stock_price=float(os.getenv("MAX_STOCK_PRICE", "2000")),
+            max_capital_per_trade=float(os.getenv("MAX_CAPITAL_PER_TRADE", "2000")),
+            intraday_leverage=float(os.getenv("INTRADAY_LEVERAGE", "5")),
+        )

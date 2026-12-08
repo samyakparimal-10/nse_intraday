@@ -1,0 +1,1376 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light">
+  <title>NSE Intraday AI — Daily P&amp;L &amp; Trading Desk</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg-base: #f5efe9;
+      --surface: #ffffff;
+      --surface-soft: #faf7f4;
+      --surface-pill: #efe9e3;
+      --ink-primary: #171513;
+      --ink-secondary: #6d655e;
+      --ink-muted: #9b9188;
+      --border-subtle: rgba(23, 21, 19, 0.08);
+      --shadow-card: 0 16px 38px rgba(42, 30, 20, 0.06);
+      --shadow-float: 0 20px 46px rgba(42, 30, 20, 0.09);
+      --accent-amber: #f7d466;
+      --accent-amber-ink: #2c2206;
+      --accent-green-bg: #e7f7ee;
+      --accent-green: #16794c;
+      --accent-red-bg: #fdeceb;
+      --accent-red: #b42318;
+      --accent-indigo-bg: #efedfe;
+      --accent-indigo: #4d3ec7;
+      --accent-warn-bg: #fff4d8;
+      --accent-warn: #8c5a00;
+      --radius-xl: 26px;
+      --radius-lg: 18px;
+      --radius-pill: 999px;
+      --font-sans: "Plus Jakarta Sans", "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: var(--font-sans);
+      color: var(--ink-primary);
+      background:
+        radial-gradient(1200px 520px at 85% 95%, rgba(182, 152, 132, 0.38) 0%, transparent 65%),
+        radial-gradient(950px 500px at 20% 88%, rgba(212, 189, 171, 0.42) 0%, transparent 60%),
+        linear-gradient(180deg, #faf7f3 0%, var(--bg-base) 48%, #e6d7cb 100%);
+      background-attachment: fixed;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .tabular { font-variant-numeric: tabular-nums; }
+    button, select, input { font: inherit; color: inherit; }
+
+    button:focus-visible, select:focus-visible, input:focus-visible, a:focus-visible {
+      outline: 2px solid var(--ink-primary);
+      outline-offset: 2px;
+    }
+
+    .app-shell {
+      max-width: 1360px;
+      margin: 0 auto;
+      padding: 18px 22px 44px;
+    }
+
+    /* Top Navigation */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      background: rgba(255, 255, 255, 0.92);
+      backdrop-filter: blur(12px);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-pill);
+      padding: 8px 12px 8px 18px;
+      box-shadow: 0 10px 28px rgba(34, 24, 16, 0.05);
+      position: sticky;
+      top: 12px;
+      z-index: 30;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 1.02rem;
+      letter-spacing: -0.02em;
+      white-space: nowrap;
+    }
+
+    .brand-mark {
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      background: var(--ink-primary);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-size: 0.88rem;
+      font-weight: 700;
+    }
+
+    .nav-tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .nav-tab {
+      border: 0;
+      background: transparent;
+      color: var(--ink-secondary);
+      padding: 8px 16px;
+      border-radius: var(--radius-pill);
+      font-size: 0.9rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .nav-tab:hover { background: var(--surface-pill); color: var(--ink-primary); }
+    .nav-tab.active { background: var(--ink-primary); color: #fff; }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .pill-btn {
+      border: 1px solid var(--border-subtle);
+      background: var(--surface);
+      color: var(--ink-primary);
+      border-radius: var(--radius-pill);
+      padding: 8px 14px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      text-decoration: none;
+    }
+
+    .pill-btn:hover { background: var(--surface-soft); }
+    .pill-btn-dark {
+      background: var(--ink-primary);
+      color: #fff;
+      border-color: var(--ink-primary);
+    }
+    .pill-btn-dark:hover { opacity: 0.9; background: var(--ink-primary); }
+
+    /* Hero Header */
+    .hero-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin: 24px 4px 20px;
+      flex-wrap: wrap;
+    }
+
+    .hero-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .avatar-circle {
+      width: 46px;
+      height: 46px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, #221f1c 0%, #5c4b3f 100%);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      font-size: 1.05rem;
+    }
+
+    .hero-title {
+      margin: 0;
+      font-size: clamp(1.45rem, 2.2vw, 1.95rem);
+      font-weight: 700;
+      letter-spacing: -0.03em;
+    }
+
+    .hero-sub {
+      margin: 2px 0 0;
+      font-size: 0.86rem;
+      color: var(--ink-secondary);
+    }
+
+    .hero-scope-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: rgba(255, 255, 255, 0.88);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-pill);
+      padding: 8px 16px;
+      font-size: 0.9rem;
+      font-weight: 700;
+    }
+
+    /* 3-Column Bento Grid */
+    .bento-grid {
+      display: grid;
+      grid-template-columns: 315px minmax(0, 1fr) 305px;
+      gap: 22px;
+      align-items: start;
+    }
+
+    .col-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-xl);
+      padding: 20px 22px;
+      box-shadow: var(--shadow-card);
+    }
+
+    .card-soft {
+      background: rgba(255, 255, 255, 0.82);
+      backdrop-filter: blur(8px);
+    }
+
+    .card-amber {
+      background: linear-gradient(145deg, #fbe07e 0%, var(--accent-amber) 100%);
+      color: var(--accent-amber-ink);
+      border: 1px solid rgba(154, 117, 10, 0.16);
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .card-title {
+      margin: 0;
+      font-size: 0.98rem;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 10px;
+      border-radius: var(--radius-pill);
+      font-size: 0.74rem;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    .badge-green { background: var(--accent-green-bg); color: var(--accent-green); }
+    .badge-red { background: var(--accent-red-bg); color: var(--accent-red); }
+    .badge-indigo { background: var(--accent-indigo-bg); color: var(--accent-indigo); }
+    .badge-warn { background: var(--accent-warn-bg); color: var(--accent-warn); }
+    .badge-dark { background: var(--ink-primary); color: #fff; }
+    .badge-soft { background: var(--surface-pill); color: var(--ink-secondary); }
+
+    .hero-kpi-value {
+      font-size: clamp(2.3rem, 3.3vw, 3rem);
+      font-weight: 700;
+      letter-spacing: -0.04em;
+      line-height: 1.05;
+      margin: 4px 0 6px;
+    }
+
+    .kpi-pos { color: var(--accent-green); }
+    .kpi-neg { color: var(--accent-red); }
+
+    .muted-caption {
+      font-size: 0.84rem;
+      color: var(--ink-secondary);
+      margin: 0;
+    }
+
+    .amber-stats-row {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      margin-top: 12px;
+    }
+
+    .amber-stat-num {
+      font-size: 1.65rem;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      line-height: 1.1;
+    }
+
+    .amber-stat-label {
+      font-size: 0.75rem;
+      opacity: 0.82;
+      font-weight: 600;
+      margin-top: 2px;
+    }
+
+    /* Clickable Daily Session Picker */
+    .day-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .day-row-btn {
+      width: 100%;
+      border: 1px solid transparent;
+      background: var(--surface-soft);
+      border-radius: 14px;
+      padding: 10px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease, transform 0.14s ease;
+      text-align: left;
+    }
+
+    .day-row-btn:hover {
+      background: #f3ece5;
+      transform: translateX(2px);
+    }
+
+    .day-row-btn.active {
+      background: var(--ink-primary);
+      color: #fff;
+      border-color: var(--ink-primary);
+    }
+
+    .day-row-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .day-row-date { font-size: 0.88rem; font-weight: 700; }
+    .day-row-sub { font-size: 0.74rem; opacity: 0.75; }
+
+    /* Center Column: Floating Trade Cards */
+    .section-heading {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 0 4px;
+    }
+
+    .section-heading h2 {
+      margin: 0;
+      font-size: 1.05rem;
+      font-weight: 700;
+    }
+
+    .signal-cards-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .signal-card {
+      background: var(--surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-xl);
+      padding: 18px 22px;
+      box-shadow: var(--shadow-float);
+      transition: transform 0.15s ease;
+    }
+
+    .signal-card:hover { transform: translateY(-2px); }
+
+    .signal-meta-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+      margin: 12px 0;
+      padding: 12px 0;
+      border-top: 1px solid var(--border-subtle);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .meta-label {
+      font-size: 0.72rem;
+      color: var(--ink-muted);
+      font-weight: 600;
+      margin-bottom: 2px;
+    }
+
+    .meta-value {
+      font-size: 0.92rem;
+      font-weight: 700;
+    }
+
+    .signal-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .signal-catalyst {
+      font-size: 0.81rem;
+      color: var(--ink-secondary);
+      margin: 0;
+      flex: 1 1 220px;
+    }
+
+    /* Quick Actions & Watchlist */
+    .quick-list {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .quick-item {
+      width: 100%;
+      border: 0;
+      background: transparent;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 4px;
+      border-bottom: 1px solid var(--border-subtle);
+      text-align: left;
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      color: var(--ink-primary);
+    }
+
+    .quick-item:last-child { border-bottom: 0; }
+    .quick-item:hover { color: var(--accent-indigo); }
+
+    .rule-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-top: 6px;
+    }
+
+    .rule-box {
+      background: var(--surface-soft);
+      border-radius: 14px;
+      padding: 10px 12px;
+    }
+
+    .chart-box {
+      width: 100%;
+      height: 150px;
+      display: block;
+    }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      border-radius: var(--radius-lg);
+      border: 1px solid var(--border-subtle);
+      background: var(--surface);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.85rem;
+    }
+
+    th, td {
+      padding: 11px 12px;
+      text-align: left;
+      border-bottom: 1px solid var(--border-subtle);
+      white-space: nowrap;
+    }
+
+    th {
+      font-size: 0.74rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--ink-secondary);
+      background: var(--surface-soft);
+      font-weight: 700;
+    }
+
+    tr:last-child td { border-bottom: 0; }
+    tbody tr:hover { background: #fbf8f5; }
+    tbody tr.clickable-row { cursor: pointer; }
+
+    .filter-row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+      align-items: center;
+    }
+
+    .search-input, .select-pill {
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-pill);
+      padding: 8px 14px;
+      font-size: 0.85rem;
+      background: var(--surface);
+    }
+
+    .search-input { min-width: 220px; }
+
+    .view-panel { display: none; }
+    .view-panel.active { display: block; }
+
+    .empty-state {
+      text-align: center;
+      padding: 36px 20px;
+      color: var(--ink-secondary);
+      font-size: 0.9rem;
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 22px;
+      right: 22px;
+      background: var(--ink-primary);
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: var(--radius-pill);
+      font-size: 0.84rem;
+      font-weight: 600;
+      box-shadow: var(--shadow-float);
+      opacity: 0;
+      transform: translateY(10px);
+      pointer-events: none;
+      transition: opacity 0.18s ease, transform 0.18s ease;
+      z-index: 50;
+    }
+
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    @media (max-width: 1120px) {
+      .bento-grid { grid-template-columns: 1fr; }
+      .signal-meta-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Pill Navigation -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark">₹</span>
+        <span>NSE Intraday AI</span>
+      </div>
+
+      <nav class="nav-tabs" aria-label="Dashboard sections">
+        <button class="nav-tab active" data-tab="overview">Daily Desk</button>
+        <button class="nav-tab" data-tab="daily">Daily P&amp;L</button>
+        <button class="nav-tab" data-tab="trades">Trade Ledger</button>
+        <button class="nav-tab" data-tab="watchlist">AI Watchlist</button>
+        <button class="nav-tab" data-tab="kb">Strategy Lab</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button class="pill-btn" id="refreshBtn" type="button">↻ Refresh</button>
+        <a class="pill-btn pill-btn-dark" href="/api/export/daily.csv" download="daily_pnl.csv">⬇ Excel CSV</a>
+      </div>
+    </header>
+
+    <!-- Greeting & Active Date -->
+    <section class="hero-bar">
+      <div class="hero-title-wrap">
+        <div class="avatar-circle">A</div>
+        <div>
+          <h1 class="hero-title">Hi, Aaryan!</h1>
+          <p class="hero-sub">Daily Intraday Accuracy &amp; P&amp;L Tracker • Click any date to inspect that day's trades</p>
+        </div>
+      </div>
+
+      <div class="hero-scope-pill">
+        <span id="activeScopeLabel">Latest Session</span>
+        <span class="badge badge-soft tabular" id="lastUpdatedBadge">Loading...</span>
+      </div>
+    </section>
+
+    <!-- TAB 1: DAILY DESK (BENTO) -->
+    <main id="tab-overview" class="view-panel active">
+      <div class="bento-grid">
+        <!-- Left Column: Day Hero P&L + Outcome Card + Clickable Date List -->
+        <div class="col-stack">
+          <div class="card card-soft">
+            <div class="card-header">
+              <span class="card-title" id="heroCardTitle">Session P&amp;L</span>
+              <span class="badge badge-soft tabular" id="heroDateBadge">—</span>
+            </div>
+            <div class="hero-kpi-value tabular" id="heroPnl">₹0.00</div>
+            <p class="muted-caption tabular" id="heroCaption">0 trades • 0.0% win rate</p>
+          </div>
+
+          <div class="card card-amber">
+            <div class="card-header">
+              <span class="card-title">Outcome Breakdown</span>
+              <span class="badge badge-dark tabular" id="avgRrBadge">Avg 0.00R</span>
+            </div>
+            <div class="amber-stats-row">
+              <div>
+                <div class="amber-stat-num tabular" id="statTargets">0</div>
+                <div class="amber-stat-label">Target Hit</div>
+              </div>
+              <div>
+                <div class="amber-stat-num tabular" id="statSls">0</div>
+                <div class="amber-stat-label">SL Hit</div>
+              </div>
+              <div>
+                <div class="amber-stat-num tabular" id="statExpired">0</div>
+                <div class="amber-stat-label">Expired / Open</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Trading Days</h2>
+              <span class="badge badge-soft tabular" id="daysCountBadge">0 days</span>
+            </div>
+            <div class="day-list" id="dayPickerList"></div>
+          </div>
+        </div>
+
+        <!-- Center Column: Equity Curve + Selected Day's Detailed Trade Cards -->
+        <div class="col-stack">
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title" id="curveTitle">Session P&amp;L Curve</h2>
+              <span class="badge badge-soft tabular" id="curvePointsBadge">0 closed</span>
+            </div>
+            <svg id="equitySvg" class="chart-box" viewBox="0 0 360 150" role="img" aria-label="P&amp;L curve"></svg>
+          </div>
+
+          <div class="section-heading">
+            <h2 id="cardsHeading">Selected Day's Trades</h2>
+            <span class="badge badge-dark tabular" id="cardsCountBadge">0 trades</span>
+          </div>
+
+          <div class="signal-cards-stack" id="signalCardsContainer"></div>
+        </div>
+
+        <!-- Right Column: 5x Intraday Setup + Exports + Watchlist Preview -->
+        <div class="col-stack">
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">5x Intraday Rules</h2>
+              <span class="badge badge-indigo">MIS Sizing</span>
+            </div>
+            <div class="rule-grid">
+              <div class="rule-box">
+                <div class="meta-label">Capital / Trade</div>
+                <div class="meta-value tabular" id="cfgCapital">₹2,000</div>
+              </div>
+              <div class="rule-box">
+                <div class="meta-label">Leverage</div>
+                <div class="meta-value tabular" id="cfgLeverage">5x</div>
+              </div>
+              <div class="rule-box">
+                <div class="meta-label">Buying Power</div>
+                <div class="meta-value tabular" id="cfgBuyingPower">₹10,000</div>
+              </div>
+              <div class="rule-box">
+                <div class="meta-label">Stock Price Cap</div>
+                <div class="meta-value tabular" id="cfgMaxPrice">≤ ₹2,000</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Excel Sheets &amp; Actions</h2>
+              <span class="badge badge-soft">CSV</span>
+            </div>
+            <div class="quick-list">
+              <a class="quick-item" href="/api/export/daily.csv" download="daily_pnl.csv">
+                <span>📊 Daily Final P&amp;L Sheet (.csv)</span>
+                <span>→</span>
+              </a>
+              <a class="quick-item" href="/api/export/trades.csv" download="trades_history.csv">
+                <span>📑 Full Trades Ledger (.csv)</span>
+                <span>→</span>
+              </a>
+              <button class="quick-item" id="saveReportsBtn" type="button">
+                <span>💾 Save CSVs to data/reports/</span>
+                <span>→</span>
+              </button>
+              <button class="quick-item" id="jumpDailyBtn" type="button">
+                <span>📅 Open Daily P&amp;L Table</span>
+                <span>→</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Today's AI Watchlist</h2>
+              <span class="badge badge-soft tabular" id="watchlistCountBadge">0</span>
+            </div>
+            <div class="quick-list" id="miniWatchlist"></div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- TAB 2: DAILY P&L SUMMARY TABLE (CLICK ROW -> DRILL DOWN) -->
+    <section id="tab-daily" class="view-panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Daily Final Profit &amp; Loss</h2>
+            <p class="muted-caption" style="margin-top:4px;">Click any date row to view all trades for that day.</p>
+          </div>
+          <a class="pill-btn pill-btn-dark" href="/api/export/daily.csv" download="daily_pnl.csv">⬇ Download Daily P&amp;L CSV</a>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Date (IST)</th>
+                <th>Trades</th>
+                <th>Target Hit</th>
+                <th>SL Hit</th>
+                <th>Expired</th>
+                <th>Win Rate %</th>
+                <th>Avg R:R</th>
+                <th>Daily P&amp;L</th>
+                <th>Cumulative P&amp;L</th>
+              </tr>
+            </thead>
+            <tbody id="dailyTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: FULL TRADE LEDGER -->
+    <section id="tab-trades" class="view-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Trade Ledger</h2>
+          <a class="pill-btn pill-btn-dark" href="/api/export/trades.csv" download="trades_history.csv">⬇ Download Trades CSV</a>
+        </div>
+        <div class="filter-row">
+          <input type="search" id="symbolSearch" class="search-input" placeholder="Search symbol or catalyst...">
+          <select id="dateSelectLedger" class="select-pill"></select>
+          <select id="statusFilter" class="select-pill">
+            <option value="ALL">All Statuses</option>
+            <option value="TARGET_HIT">TARGET_HIT</option>
+            <option value="SL_HIT">SL_HIT</option>
+            <option value="EXPIRED">EXPIRED</option>
+            <option value="OPEN">OPEN</option>
+          </select>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Time</th>
+                <th>Symbol</th>
+                <th>Side</th>
+                <th>Setup</th>
+                <th>Entry</th>
+                <th>SL</th>
+                <th>Target</th>
+                <th>Exit</th>
+                <th>Qty</th>
+                <th>Status</th>
+                <th>R</th>
+                <th>Net P&amp;L</th>
+              </tr>
+            </thead>
+            <tbody id="tradesTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: AI WATCHLIST -->
+    <section id="tab-watchlist" class="view-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Pre-Market AI Watchlist</h2>
+          <span class="badge badge-soft" id="wlMetaBadge">—</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Rank</th>
+                <th>Symbol</th>
+                <th>Sentiment</th>
+                <th>Score</th>
+                <th>Mentions</th>
+                <th>Catalyst</th>
+                <th>Sources</th>
+              </tr>
+            </thead>
+            <tbody id="watchlistTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: STRATEGY LAB (KNOWLEDGE BASE) -->
+    <section id="tab-kb" class="view-panel">
+      <div class="bento-grid" style="grid-template-columns: 1fr 1fr;">
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Verified Strategies</h2>
+            <span class="badge badge-green" id="kbVerifiedCount">0</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Strategy</th>
+                  <th>Side</th>
+                  <th>Trades</th>
+                  <th>Win Rate</th>
+                  <th>PF</th>
+                  <th>Net P&amp;L %</th>
+                </tr>
+              </thead>
+              <tbody id="kbVerifiedBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Rejected Draft Log</h2>
+            <span class="badge badge-red" id="kbRejectedCount">0</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Strategy</th>
+                  <th>Trades</th>
+                  <th>Win Rate</th>
+                  <th>PF</th>
+                  <th>Reason</th>
+                </tr>
+              </thead>
+              <tbody id="kbRejectedBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const state = {
+      data: null,
+      selectedDate: null, // defaults to newest trading day, or "ALL"
+      activeTab: "overview",
+      search: "",
+      statusFilter: "ALL",
+    };
+
+    const inrFmt = new Intl.NumberFormat("en-IN", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+
+    function fmtInr(val) {
+      const n = Number(val || 0);
+      const sign = n > 0 ? "+" : (n < 0 ? "-" : "");
+      return `${sign}₹${inrFmt.format(Math.abs(n))}`;
+    }
+
+    function fmtPrice(val) {
+      if (val === null || val === undefined || val === "") return "—";
+      return `₹${inrFmt.format(Number(val))}`;
+    }
+
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined && text !== null) node.textContent = String(text);
+      return node;
+    }
+
+    function statusBadgeClass(status) {
+      if (status === "TARGET_HIT" || status === "BULLISH") return "badge badge-green";
+      if (status === "SL_HIT" || status === "BEARISH") return "badge badge-red";
+      if (status === "EXPIRED") return "badge badge-indigo";
+      return "badge badge-warn";
+    }
+
+    function showToast(msg) {
+      const t = document.getElementById("toast");
+      t.textContent = msg;
+      t.classList.add("show");
+      setTimeout(() => t.classList.remove("show"), 2600);
+    }
+
+    function switchTab(tabName) {
+      document.querySelectorAll(".nav-tab").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".view-panel").forEach((p) => p.classList.remove("active"));
+      const targetBtn = document.querySelector(`.nav-tab[data-tab="${tabName}"]`);
+      if (targetBtn) targetBtn.classList.add("active");
+      state.activeTab = tabName;
+      document.getElementById(`tab-${tabName}`).classList.add("active");
+    }
+
+    function selectDate(dateStr) {
+      state.selectedDate = dateStr;
+      renderAll();
+    }
+
+    function getFilteredSignals(applyTableFilters = false) {
+      if (!state.data) return [];
+      return state.data.signals.filter((s) => {
+        if (state.selectedDate && state.selectedDate !== "ALL" && s.date_ist !== state.selectedDate) return false;
+        if (applyTableFilters) {
+          if (state.statusFilter !== "ALL" && s.status !== state.statusFilter) return false;
+          if (state.search) {
+            const q = state.search.toLowerCase();
+            if (!s.symbol.toLowerCase().includes(q) && !s.catalyst.toLowerCase().includes(q)) return false;
+          }
+        }
+        return true;
+      });
+    }
+
+    function renderEquityCurve(signals) {
+      const svg = document.getElementById("equitySvg");
+      svg.replaceChildren();
+      const ordered = [...signals].reverse();
+      const points = [0];
+      let acc = 0;
+      for (const s of ordered) {
+        if (s.status !== "OPEN") {
+          acc += Number(s.net_pnl || 0);
+          points.push(acc);
+        }
+      }
+      document.getElementById("curvePointsBadge").textContent = `${points.length - 1} closed`;
+
+      const ns = "http://www.w3.org/2000/svg";
+      const w = 360, h = 150, pad = 16;
+      const minV = Math.min(...points, 0);
+      const maxV = Math.max(...points, 0);
+      const span = maxV - minV || 1;
+
+      const zeroY = h - pad - ((0 - minV) / span) * (h - 2 * pad);
+      const zeroLine = document.createElementNS(ns, "line");
+      zeroLine.setAttribute("x1", pad);
+      zeroLine.setAttribute("x2", w - pad);
+      zeroLine.setAttribute("y1", zeroY);
+      zeroLine.setAttribute("y2", zeroY);
+      zeroLine.setAttribute("stroke", "rgba(23,21,19,0.14)");
+      zeroLine.setAttribute("stroke-dasharray", "4 4");
+      svg.appendChild(zeroLine);
+
+      if (points.length < 2) {
+        const txt = document.createElementNS(ns, "text");
+        txt.setAttribute("x", w / 2);
+        txt.setAttribute("y", h / 2);
+        txt.setAttribute("text-anchor", "middle");
+        txt.setAttribute("fill", "#9b9188");
+        txt.setAttribute("font-size", "12");
+        txt.textContent = "Waiting for closed trades";
+        svg.appendChild(txt);
+        return;
+      }
+
+      const coords = points.map((v, idx) => {
+        const x = pad + (idx / (points.length - 1)) * (w - 2 * pad);
+        const y = h - pad - ((v - minV) / span) * (h - 2 * pad);
+        return [x, y];
+      });
+
+      const d = coords.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+      const strokeColor = acc >= 0 ? "#16794c" : "#b42318";
+
+      const path = document.createElementNS(ns, "path");
+      path.setAttribute("d", d);
+      path.setAttribute("fill", "none");
+      path.setAttribute("stroke", strokeColor);
+      path.setAttribute("stroke-width", "3");
+      path.setAttribute("stroke-linecap", "round");
+      path.setAttribute("stroke-linejoin", "round");
+      svg.appendChild(path);
+
+      for (const [cx, cy] of coords.slice(1)) {
+        const dot = document.createElementNS(ns, "circle");
+        dot.setAttribute("cx", cx.toFixed(1));
+        dot.setAttribute("cy", cy.toFixed(1));
+        dot.setAttribute("r", "3.4");
+        dot.setAttribute("fill", strokeColor);
+        svg.appendChild(dot);
+      }
+    }
+
+    function renderDayPicker() {
+      const list = document.getElementById("dayPickerList");
+      list.replaceChildren();
+      const days = state.data.daily_summaries || [];
+      document.getElementById("daysCountBadge").textContent = `${days.length} day(s)`;
+
+      // Cumulative "All Days" option
+      const totalPnlAll = days.reduce((acc, d) => acc + Number(d.daily_pnl || 0), 0);
+      const totalTradesAll = days.reduce((acc, d) => acc + Number(d.total_signals || 0), 0);
+      const allBtn = el("button", `day-row-btn ${state.selectedDate === "ALL" ? "active" : ""}`);
+      allBtn.type = "button";
+      const allMeta = el("div", "day-row-meta");
+      allMeta.append(
+        el("span", "day-row-date", "All Trading Days"),
+        el("span", "day-row-sub", `${totalTradesAll} total trades`)
+      );
+      allBtn.append(
+        allMeta,
+        el("span", `badge tabular ${totalPnlAll >= 0 ? "badge-green" : "badge-red"}`, fmtInr(totalPnlAll))
+      );
+      allBtn.addEventListener("click", () => selectDate("ALL"));
+      list.appendChild(allBtn);
+
+      for (const d of days) {
+        const btn = el("button", `day-row-btn ${state.selectedDate === d.date_ist ? "active" : ""}`);
+        btn.type = "button";
+        const meta = el("div", "day-row-meta");
+        meta.append(
+          el("span", "day-row-date tabular", d.date_ist),
+          el("span", "day-row-sub tabular", `${d.total_signals} trades • ${Number(d.win_rate_pct).toFixed(0)}% WR`)
+        );
+        const p = Number(d.daily_pnl || 0);
+        btn.append(
+          meta,
+          el("span", `badge tabular ${p >= 0 ? "badge-green" : "badge-red"}`, fmtInr(p))
+        );
+        btn.addEventListener("click", () => selectDate(d.date_ist));
+        list.appendChild(btn);
+      }
+    }
+
+    function renderOverview() {
+      const signals = getFilteredSignals(false);
+      const targets = signals.filter((s) => s.status === "TARGET_HIT").length;
+      const sls = signals.filter((s) => s.status === "SL_HIT").length;
+      const expiredOrOpen = signals.filter((s) => s.status === "EXPIRED" || s.status === "OPEN").length;
+      const decided = targets + sls;
+      const winRate = decided > 0 ? (targets / decided) * 100 : 0;
+
+      const resolved = signals.filter((s) => s.status !== "OPEN" && s.r_multiple !== null);
+      const avgRr = resolved.length
+        ? resolved.reduce((acc, s) => acc + Number(s.r_multiple || 0), 0) / resolved.length
+        : 0;
+      const totalPnl = resolved.reduce((acc, s) => acc + Number(s.net_pnl || 0), 0);
+
+      const isAll = !state.selectedDate || state.selectedDate === "ALL";
+      document.getElementById("activeScopeLabel").textContent =
+        isAll ? "Cumulative (All Days)" : `Session: ${state.selectedDate}`;
+      document.getElementById("heroCardTitle").textContent = isAll ? "Cumulative Net P&L" : "Daily Final P&L";
+      document.getElementById("heroDateBadge").textContent = isAll ? "All Days" : state.selectedDate;
+      document.getElementById("cardsHeading").textContent =
+        isAll ? "All Logged Trades" : `Trades on ${state.selectedDate}`;
+      document.getElementById("cardsCountBadge").textContent = `${signals.length} trades`;
+
+      const heroEl = document.getElementById("heroPnl");
+      heroEl.textContent = fmtInr(totalPnl);
+      heroEl.className = `hero-kpi-value tabular ${totalPnl > 0 ? "kpi-pos" : totalPnl < 0 ? "kpi-neg" : ""}`;
+      document.getElementById("heroCaption").textContent =
+        `${signals.length} trades • ${winRate.toFixed(1)}% win rate`;
+
+      document.getElementById("statTargets").textContent = String(targets);
+      document.getElementById("statSls").textContent = String(sls);
+      document.getElementById("statExpired").textContent = String(expiredOrOpen);
+      document.getElementById("avgRrBadge").textContent = `Avg ${avgRr >= 0 ? "+" : ""}${avgRr.toFixed(2)}R`;
+
+      renderDayPicker();
+      renderEquityCurve(signals);
+
+      // Center Detailed Trade Cards
+      const container = document.getElementById("signalCardsContainer");
+      container.replaceChildren();
+      if (!signals.length) {
+        container.appendChild(el("div", "card empty-state", "No trades recorded for this selection."));
+      } else {
+        for (const sig of signals) {
+          const card = el("article", "signal-card");
+          const header = el("div", "card-header");
+          const leftTitle = el("div");
+          const timeStr = (sig.signal_time_ist || "").slice(11, 16);
+          leftTitle.append(
+            el("span", "card-title", `${sig.symbol} `),
+            el("span", sig.direction === "BUY" ? "badge badge-green" : "badge badge-red", sig.direction),
+            " ",
+            el("span", "badge badge-soft", `${sig.setup_type} • ${timeStr || sig.date_ist}`)
+          );
+          header.append(leftTitle, el("span", statusBadgeClass(sig.status), sig.status));
+
+          const grid = el("div", "signal-meta-grid");
+          const metaPairs = [
+            ["Entry", fmtPrice(sig.entry_price)],
+            ["Stop-Loss", fmtPrice(sig.stop_loss)],
+            ["Target (1:2)", fmtPrice(sig.target_price)],
+            ["Exit", fmtPrice(sig.exit_price)],
+            ["Qty", `${sig.qty} sh`],
+          ];
+          for (const [label, val] of metaPairs) {
+            const cell = el("div");
+            cell.append(el("div", "meta-label", label), el("div", "meta-value tabular", val));
+            grid.appendChild(cell);
+          }
+
+          const footer = el("div", "signal-footer");
+          const cat = el("p", "signal-catalyst", sig.catalyst || `${sig.date_ist} • Vol ${sig.volume_ratio}x`);
+          const pnlVal = Number(sig.net_pnl || 0);
+          const rStr = sig.r_multiple !== null ? `${sig.r_multiple >= 0 ? "+" : ""}${Number(sig.r_multiple).toFixed(2)}R` : "OPEN";
+          footer.append(
+            cat,
+            el(
+              "span",
+              `badge tabular ${pnlVal > 0 ? "badge-green" : pnlVal < 0 ? "badge-red" : "badge-soft"}`,
+              `${rStr} • ${fmtInr(pnlVal)}`
+            )
+          );
+
+          card.append(header, grid, footer);
+          container.appendChild(card);
+        }
+      }
+
+      // Config 5x info
+      const cfg = state.data.config || {};
+      document.getElementById("cfgCapital").textContent = `₹${Number(cfg.capital_per_trade || 2000).toLocaleString("en-IN")}`;
+      document.getElementById("cfgLeverage").textContent = `${Number(cfg.intraday_leverage || 5)}x`;
+      document.getElementById("cfgBuyingPower").textContent = `₹${Number(cfg.buying_power || 10000).toLocaleString("en-IN")}`;
+      document.getElementById("cfgMaxPrice").textContent =
+        Number(cfg.max_stock_price || 0) > 0 ? `≤ ₹${Number(cfg.max_stock_price).toLocaleString("en-IN")}` : "No cap";
+
+      // Mini Watchlist
+      const mini = document.getElementById("miniWatchlist");
+      mini.replaceChildren();
+      const wlRows = (state.data.watchlist && state.data.watchlist.items) || [];
+      document.getElementById("watchlistCountBadge").textContent = `${wlRows.length}`;
+      if (!wlRows.length) {
+        mini.appendChild(el("div", "empty-state", "No watchlist_today.json entries."));
+      } else {
+        for (const item of wlRows.slice(0, 5)) {
+          const row = el("div", "quick-item");
+          row.style.cursor = "default";
+          row.append(
+            el("span", "", `#${item.rank} ${item.symbol}`),
+            el("span", statusBadgeClass(item.sentiment), `${item.sentiment} ${Number(item.score).toFixed(2)}`)
+          );
+          mini.appendChild(row);
+        }
+      }
+    }
+
+    function renderTables() {
+      // Sync Ledger Date Select
+      const ledgerSel = document.getElementById("dateSelectLedger");
+      ledgerSel.replaceChildren();
+      const allOpt = el("option", "", "All Dates");
+      allOpt.value = "ALL";
+      ledgerSel.appendChild(allOpt);
+      for (const d of state.data.daily_summaries || []) {
+        const opt = el("option", "", d.date_ist);
+        opt.value = d.date_ist;
+        ledgerSel.appendChild(opt);
+      }
+      ledgerSel.value = state.selectedDate || "ALL";
+
+      const signals = getFilteredSignals(true);
+      const tBody = document.getElementById("tradesTableBody");
+      tBody.replaceChildren();
+      for (const s of signals) {
+        const tr = document.createElement("tr");
+        const timeShort = (s.signal_time_ist || "").slice(11, 16) || "—";
+        const rTxt = s.r_multiple !== null ? `${s.r_multiple >= 0 ? "+" : ""}${Number(s.r_multiple).toFixed(2)}R` : "—";
+        const vals = [
+          s.date_ist,
+          timeShort,
+          s.symbol,
+          s.direction,
+          s.setup_type,
+          fmtPrice(s.entry_price),
+          fmtPrice(s.stop_loss),
+          fmtPrice(s.target_price),
+          fmtPrice(s.exit_price),
+          s.qty,
+          null,
+          rTxt,
+          fmtInr(s.net_pnl),
+        ];
+        vals.forEach((v, idx) => {
+          const td = document.createElement("td");
+          if (idx >= 5 && idx !== 10) td.className = "tabular";
+          if (idx === 10) {
+            td.appendChild(el("span", statusBadgeClass(s.status), s.status));
+          } else {
+            if (idx === 12) {
+              td.classList.add(Number(s.net_pnl) >= 0 ? "kpi-pos" : "kpi-neg");
+              td.style.fontWeight = "700";
+            }
+            td.textContent = String(v);
+          }
+          tr.appendChild(td);
+        });
+        tBody.appendChild(tr);
+      }
+
+      // Daily P&L Table (clickable rows -> select date & jump to Daily Desk)
+      const dBody = document.getElementById("dailyTableBody");
+      dBody.replaceChildren();
+      for (const d of state.data.daily_summaries || []) {
+        const tr = document.createElement("tr");
+        tr.className = "clickable-row";
+        tr.title = `Click to inspect ${d.date_ist} trades`;
+        const vals = [
+          d.date_ist,
+          d.total_signals,
+          d.target_hits,
+          d.sl_hits,
+          d.expired,
+          `${Number(d.win_rate_pct).toFixed(1)}%`,
+          `${Number(d.avg_rr) >= 0 ? "+" : ""}${Number(d.avg_rr).toFixed(2)}R`,
+          fmtInr(d.daily_pnl),
+          fmtInr(d.cumulative_pnl),
+        ];
+        vals.forEach((v, idx) => {
+          const td = document.createElement("td");
+          if (idx > 0) td.className = "tabular";
+          if (idx === 0) td.style.fontWeight = "700";
+          if (idx === 7) {
+            td.classList.add(Number(d.daily_pnl) >= 0 ? "kpi-pos" : "kpi-neg");
+            td.style.fontWeight = "700";
+          }
+          td.textContent = String(v);
+          tr.appendChild(td);
+        });
+        tr.addEventListener("click", () => {
+          state.selectedDate = d.date_ist;
+          switchTab("overview");
+          renderAll();
+          showToast(`Showing trades for ${d.date_ist}`);
+        });
+        dBody.appendChild(tr);
+      }
+
+      // Watchlist Table
+      const wl = state.data.watchlist || { date_ist: "—", provider: "—", items: [] };
+      document.getElementById("wlMetaBadge").textContent = `${wl.date_ist || "—"} • ${wl.provider || "—"}`;
+      const wlBody = document.getElementById("watchlistTableBody");
+      wlBody.replaceChildren();
+      for (const item of wl.items || []) {
+        const tr = document.createElement("tr");
+        const rowVals = [
+          `#${item.rank}`,
+          item.symbol,
+          null,
+          Number(item.score || 0).toFixed(2),
+          item.mention_count || 1,
+          item.catalyst || "",
+          (item.sources || []).join(", "),
+        ];
+        rowVals.forEach((v, idx) => {
+          const td = document.createElement("td");
+          if (idx === 5) td.style.whiteSpace = "normal";
+          if (idx === 2) {
+            td.appendChild(el("span", statusBadgeClass(item.sentiment), item.sentiment));
+          } else {
+            td.textContent = String(v);
+          }
+          tr.appendChild(td);
+        });
+        wlBody.appendChild(tr);
+      }
+
+      // KB Tables
+      const kb = state.data.knowledge_base || { verified: [], rejected: [] };
+      document.getElementById("kbVerifiedCount").textContent = String(kb.verified.length);
+      document.getElementById("kbRejectedCount").textContent = String(kb.rejected.length);
+
+      const vBody = document.getElementById("kbVerifiedBody");
+      vBody.replaceChildren();
+      for (const s of kb.verified) {
+        const tr = document.createElement("tr");
+        [s.name || s.strategy_id, s.direction, s.total_trades, `${s.win_rate_pct}%`, s.profit_factor, `${s.net_pnl_pct}%`].forEach((v) => {
+          tr.appendChild(el("td", "tabular", v));
+        });
+        vBody.appendChild(tr);
+      }
+
+      const rBody = document.getElementById("kbRejectedBody");
+      rBody.replaceChildren();
+      for (const r of kb.rejected) {
+        const tr = document.createElement("tr");
+        [r.strategy_name || r.strategy_id, r.total_trades, `${r.win_rate_pct}%`, r.profit_factor, r.rejection_reasons].forEach((v, i) => {
+          const td = el("td", i === 4 ? "" : "tabular", v);
+          if (i === 4) td.style.whiteSpace = "normal";
+          tr.appendChild(td);
+        });
+        rBody.appendChild(tr);
+      }
+    }
+
+    function renderAll() {
+      if (!state.data) return;
+      renderOverview();
+      renderTables();
+    }
+
+    async function loadDashboard() {
+      const res = await fetch("/api/dashboard");
+      state.data = await res.json();
+      const days = state.data.daily_summaries || [];
+      if (state.selectedDate === null) {
+        state.selectedDate = days.length ? days[0].date_ist : "ALL";
+      }
+      document.getElementById("lastUpdatedBadge").textContent = `${state.data.generated_at_ist.slice(11, 16)} IST`;
+      renderAll();
+    }
+
+    document.querySelectorAll(".nav-tab").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
+
+    document.getElementById("dateSelectLedger").addEventListener("change", (e) => {
+      selectDate(e.target.value);
+    });
+
+    document.getElementById("symbolSearch").addEventListener("input", (e) => {
+      state.search = e.target.value.trim();
+      renderTables();
+    });
+
+    document.getElementById("statusFilter").addEventListener("change", (e) => {
+      state.statusFilter = e.target.value;
+      renderTables();
+    });
+
+    document.getElementById("refreshBtn").addEventListener("click", async () => {
+      await loadDashboard();
+      showToast("Refreshed from signals.db");
+    });
+
+    document.getElementById("jumpDailyBtn").addEventListener("click", () => switchTab("daily"));
+
+    document.getElementById("saveReportsBtn").addEventListener("click", async () => {
+      const res = await fetch("/api/export/refresh", { method: "POST" });
+      if (res.ok) showToast("Saved daily_pnl.csv & trades_history.csv in data/reports/");
+    });
+
+    loadDashboard();
+  </script>
+</body>
+</html>

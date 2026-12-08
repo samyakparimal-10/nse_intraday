@@ -1,0 +1,26 @@
+# Environment & credentials
+.env
+.env.*
+!.env.example
+cred.yml
+cred.yaml
+
+# Data & token cache
+data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

@@ -1,0 +1,547 @@
+"""Phase 3: Intraday Strategy Engine (9:15 AM – 3:15 PM IST).
+
+Evaluates completed 5-minute NSE equity candles for stocks in data/watchlist_today.json.
+Triggers a read-only LONG signal ONLY on strict 4-way confluence:
+  1. 15-min Opening Range Breakout (close > 09:15–09:30 ORB high)
+  2. Price above session VWAP (close > VWAP)
+  3. Volume spike (volume > 1.5x 20-period average volume)
+  4. Bullish pre-market bias (sentiment == 'BULLISH' in watchlist_today.json)
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Mapping
+
+import numpy as np
+import pandas as pd
+
+from config.settings import IST, Settings
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class WatchlistItem:
+    """Pre-market watchlist bias entry loaded from watchlist_today.json."""
+
+    symbol: str
+    sentiment: str
+    score: float
+    confidence: float
+    catalyst: str
+
+
+@dataclass(frozen=True)
+class StrategySignal:
+    """Confluence-confirmed read-only intraday trade signal."""
+
+    symbol: str
+    direction: str  # "BUY"
+    timestamp: datetime
+    entry_price: float
+    orb_high: float
+    orb_low: float
+    vwap: float
+    volume: float
+    avg_volume_20: float
+    volume_ratio: float
+    atr: float
+    ema_20: float
+    premarket_sentiment: str
+    premarket_score: float
+    catalyst: str
+    setup_type: str = "ORB_BREAKOUT"
+    suggested_stop_loss: float | None = None
+    suggested_target_price: float | None = None
+
+
+@dataclass(frozen=True)
+class StrategyEvaluation:
+    """Detailed evaluation outcome explaining why a symbol triggered or skipped."""
+
+    symbol: str
+    triggered: bool
+    reason: str
+    signal: StrategySignal | None = None
+    has_bullish_bias: bool = False
+    in_market_window: bool = False
+    orb_breakout: bool = False
+    above_vwap: bool = False
+    volume_confirmed: bool = False
+
+
+def _parse_watchlist_entries(raw_entries: list[Any]) -> dict[str, WatchlistItem]:
+    items: dict[str, WatchlistItem] = {}
+    for raw in raw_entries or []:
+        if not isinstance(raw, dict):
+            continue
+        sym = str(raw.get("symbol", "")).strip().upper().removesuffix("-EQ")
+        if not sym:
+            continue
+        items[sym] = WatchlistItem(
+            symbol=sym,
+            sentiment=str(raw.get("sentiment", "NEUTRAL")).strip().upper(),
+            score=float(raw.get("score", 0.0)),
+            confidence=float(raw.get("confidence", 0.0)),
+            catalyst=str(raw.get("catalyst", "")).strip(),
+        )
+    return items
+
+
+def load_watchlist(watchlist_path: str | Path = Path("data/watchlist_today.json")) -> dict[str, WatchlistItem]:
+    """Load today's pre-market watchlist keyed by uppercase NSE symbol."""
+    path = Path(watchlist_path)
+    if not path.exists():
+        logger.warning("Watchlist file not found at %s.", path)
+        return {}
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        logger.error("Failed to parse watchlist JSON %s: %s", path, exc)
+        return {}
+
+    return _parse_watchlist_entries(payload.get("watchlist") or [])
+
+
+def load_reserve_pool(watchlist_path: str | Path = Path("data/watchlist_today.json")) -> list[WatchlistItem]:
+    """Load ranked reserve candidates beyond the active watchlist from watchlist_today.json."""
+    path = Path(watchlist_path)
+    if not path.exists():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return []
+    return list(_parse_watchlist_entries(payload.get("reserve_pool") or []).values())
+
+
+def normalize_candles_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Return an IST-indexed, chronologically sorted OHLCV DataFrame copy."""
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+
+    out = df.copy()
+    if "timestamp" in out.columns and not isinstance(out.index, pd.DatetimeIndex):
+        out["timestamp"] = pd.to_datetime(out["timestamp"])
+        out = out.set_index("timestamp")
+    elif not isinstance(out.index, pd.DatetimeIndex):
+        out.index = pd.to_datetime(out.index)
+
+    if out.index.tz is None:
+        out.index = out.index.tz_localize(IST)
+    else:
+        out.index = out.index.tz_convert(IST)
+
+    for col in ("open", "high", "low", "close", "volume"):
+        out[col] = pd.to_numeric(out[col], errors="coerce")
+
+    out = out.dropna(subset=["open", "high", "low", "close", "volume"])
+    return out.sort_index()
+
+
+def compute_session_vwap(session_df: pd.DataFrame) -> pd.Series:
+    """Compute intraday session VWAP resetting at market open."""
+    typical_price = (session_df["high"] + session_df["low"] + session_df["close"]) / 3.0
+    cum_vol = session_df["volume"].cumsum()
+    cum_pv = (typical_price * session_df["volume"]).cumsum()
+    return cum_pv / cum_vol.replace(0.0, np.nan)
+
+
+def compute_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
+    """Compute Wilder's Average True Range (ATR)."""
+    prev_close = df["close"].shift(1)
+    tr = pd.concat(
+        [
+            df["high"] - df["low"],
+            (df["high"] - prev_close).abs(),
+            (df["low"] - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    return tr.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
+
+
+def compute_ema(series: pd.Series, period: int = 20) -> pd.Series:
+    """Compute Exponential Moving Average."""
+    return series.ewm(span=period, min_periods=period, adjust=False).mean()
+
+
+class IntradayStrategy:
+    """Evaluates completed 5-minute candles for strict ORB + VWAP + Volume + Bias confluence."""
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        watchlist: Mapping[str, WatchlistItem] | None = None,
+    ) -> None:
+        self.settings = settings or Settings()
+        self._watchlist: dict[str, WatchlistItem] = (
+            dict(watchlist)
+            if watchlist is not None
+            else load_watchlist(self.settings.watchlist_path)
+        )
+        self._kb_mtime_ns: int | None = None
+        self._verified_kb_strategies: list[Any] = []
+
+    def _get_verified_kb_strategies(self) -> list[Any]:
+        """Load only Status: VERIFIED strategies from knowledge_base.md (never TESTING/REJECTED)."""
+        kb_path = self.settings.knowledge_base_path
+        if not kb_path.exists():
+            self._kb_mtime_ns = None
+            self._verified_kb_strategies = []
+            return []
+
+        mtime_ns = kb_path.stat().st_mtime_ns
+        if mtime_ns != self._kb_mtime_ns:
+            from core.silent_tester import load_kb_strategies
+
+            self._verified_kb_strategies = load_kb_strategies(
+                kb_path=kb_path,
+                status_filter="VERIFIED",
+            )
+            self._kb_mtime_ns = mtime_ns
+        return self._verified_kb_strategies
+
+    def _evaluate_verified_kb(
+        self,
+        sym: str,
+        df: pd.DataFrame,
+        bias: WatchlistItem,
+        orb_high: float,
+        orb_low: float,
+        latest_vwap: float,
+        latest_volume: float,
+        avg_vol_20: float,
+        volume_ratio: float,
+        latest_atr: float,
+        latest_ema: float,
+    ) -> StrategyEvaluation | None:
+        verified_strats = self._get_verified_kb_strategies()
+        if not verified_strats:
+            return None
+
+        from core.silent_tester import evaluate_kb_strategy_latest_bar
+
+        latest_ts = df.index[-1].to_pydatetime()
+        for kb_strat in verified_strats:
+            if bias.sentiment == "BULLISH" and kb_strat.direction not in ("BUY", "BOTH"):
+                continue
+            if bias.sentiment == "BEARISH" and kb_strat.direction not in ("SELL", "BOTH"):
+                continue
+
+            pref_dir = "BUY" if bias.sentiment == "BULLISH" else "SELL"
+            hit = evaluate_kb_strategy_latest_bar(
+                kb_strat,
+                df,
+                tick_size=self.settings.tick_size,
+                preferred_direction=pref_dir,
+            )
+            if hit is None:
+                continue
+
+            setup_tag = f"KB_{kb_strat.strategy_id.upper()[:28]}"
+            signal = StrategySignal(
+                symbol=sym,
+                direction=hit["direction"],
+                timestamp=latest_ts,
+                entry_price=float(hit["entry_price"]),
+                orb_high=orb_high,
+                orb_low=orb_low,
+                vwap=round(latest_vwap, 2),
+                volume=latest_volume,
+                avg_volume_20=round(avg_vol_20, 2),
+                volume_ratio=round(volume_ratio, 2),
+                atr=round(float(hit.get("atr", latest_atr)), 4),
+                ema_20=round(float(hit["entry_price"]) if np.isnan(latest_ema) else latest_ema, 2),
+                premarket_sentiment=bias.sentiment,
+                premarket_score=bias.score,
+                catalyst=bias.catalyst,
+                setup_type=setup_tag,
+                suggested_stop_loss=float(hit["stop_loss"]),
+                suggested_target_price=float(hit["target_price"]),
+            )
+            return StrategyEvaluation(
+                symbol=sym,
+                triggered=True,
+                reason=f"Triggered {hit['direction']} via verified KB strategy '{kb_strat.name}'.",
+                signal=signal,
+                has_bullish_bias=bias.sentiment == "BULLISH",
+                in_market_window=True,
+                orb_breakout=False,
+                above_vwap=float(hit["entry_price"]) > latest_vwap,
+                volume_confirmed=volume_ratio > self.settings.volume_spike_multiplier,
+            )
+
+        return None
+
+    @property
+    def watchlist(self) -> dict[str, WatchlistItem]:
+        return self._watchlist
+
+    def reload_watchlist(self, watchlist_path: str | Path | None = None) -> dict[str, WatchlistItem]:
+        """Reload watchlist_today.json from disk."""
+        path = Path(watchlist_path) if watchlist_path else self.settings.watchlist_path
+        self._watchlist = load_watchlist(path)
+        return self._watchlist
+
+    def swap_watchlist_symbol(self, old_symbol: str, new_item: WatchlistItem) -> None:
+        """Replace an inactive watchlist stock with a researched reserve candidate."""
+        old_key = old_symbol.strip().upper().removesuffix("-EQ")
+        self._watchlist.pop(old_key, None)
+        self._watchlist[new_item.symbol] = new_item
+
+    def evaluate_symbol(
+        self,
+        symbol: str,
+        candles_5m: pd.DataFrame,
+        watchlist_item: WatchlistItem | None = None,
+    ) -> StrategyEvaluation:
+        """Evaluate completed 5m candles for a single NSE equity symbol."""
+        sym = symbol.strip().upper().removesuffix("-EQ")
+        bias = watchlist_item or self._watchlist.get(sym)
+        if bias is None:
+            return StrategyEvaluation(
+                symbol=sym,
+                triggered=False,
+                reason=f"{sym} is not in today's watchlist.",
+            )
+
+        has_bullish_bias = bias.sentiment == self.settings.required_premarket_sentiment
+        has_bearish_bias = bias.sentiment == "BEARISH"
+        if not (has_bullish_bias or has_bearish_bias):
+            return StrategyEvaluation(
+                symbol=sym,
+                triggered=False,
+                reason=f"Pre-market bias is {bias.sentiment} (requires BULLISH or BEARISH).",
+                has_bullish_bias=False,
+            )
+
+        direction = "BUY" if has_bullish_bias else "SELL"
+
+        df = normalize_candles_df(candles_5m)
+        min_required = self.settings.volume_lookback + 1
+        if len(df) < min_required:
+            return StrategyEvaluation(
+                symbol=sym,
+                triggered=False,
+                reason=f"Insufficient 5m candles ({len(df)}/{min_required} required).",
+                has_bullish_bias=has_bullish_bias,
+            )
+
+        latest_ts = df.index[-1].to_pydatetime()
+        latest_time = latest_ts.time()
+        session_date = latest_ts.date()
+        session_df = df[(df.index.date == session_date) & (df.index.time >= self.settings.market_open)]
+        latest_close = float(df.iloc[-1]["close"])
+        min_px = self.settings.min_stock_price
+        max_px = self.settings.max_stock_price
+        price_ok = not ((min_px > 0 and latest_close < min_px) or (max_px > 0 and latest_close > max_px))
+
+        in_market_window = self.settings.orb_end <= latest_time < self.settings.signal_cutoff
+        if not in_market_window:
+            if price_ok and (self.settings.market_open <= latest_time < self.settings.signal_cutoff) and not session_df.empty:
+                early_vwap = float(compute_session_vwap(session_df).iloc[-1])
+                early_atr = float(compute_atr(df, period=self.settings.atr_period).iloc[-1])
+                early_ema = float(compute_ema(df["close"], period=self.settings.ema_period).iloc[-1])
+                early_avg_vol = float(df["volume"].iloc[-(self.settings.volume_lookback + 1) : -1].mean())
+                early_vol = float(df.iloc[-1]["volume"])
+                if not np.isnan(early_vwap) and not np.isnan(early_atr) and early_atr > 0 and early_avg_vol > 0:
+                    kb_early = self._evaluate_verified_kb(
+                        sym=sym,
+                        df=df,
+                        bias=bias,
+                        orb_high=float(session_df["high"].max()),
+                        orb_low=float(session_df["low"].min()),
+                        latest_vwap=early_vwap,
+                        latest_volume=early_vol,
+                        avg_vol_20=early_avg_vol,
+                        volume_ratio=early_vol / early_avg_vol,
+                        latest_atr=early_atr,
+                        latest_ema=early_ema,
+                    )
+                    if kb_early is not None:
+                        return kb_early
+            return StrategyEvaluation(
+                symbol=sym,
+                triggered=False,
+                reason=f"Candle timestamp {latest_ts.strftime('%H:%M')} IST is outside post-ORB signal window (09:30–15:15).",
+                has_bullish_bias=has_bullish_bias,
+                in_market_window=False,
+            )
+
+        if session_df.empty:
+            return StrategyEvaluation(
+                symbol=sym,
+                triggered=False,
+                reason="No session candles found for current trading day.",
+                has_bullish_bias=has_bullish_bias,
+                in_market_window=True,
+            )
+
+        orb_df = session_df[
+            (session_df.index.time >= self.settings.market_open)
+            & (session_df.index.time < self.settings.orb_end)
+        ]
+        if orb_df.empty:
+            return StrategyEvaluation(
+                symbol=sym,
+                triggered=False,
+                reason="Missing 15-minute Opening Range candles (09:15–09:30 IST).",
+                has_bullish_bias=has_bullish_bias,
+                in_market_window=True,
+            )
+
+        orb_high = float(orb_df["high"].max())
+        orb_low = float(orb_df["low"].min())
+
+        vwap_series = compute_session_vwap(session_df)
+        latest_vwap = float(vwap_series.iloc[-1])
+
+        atr_series = compute_atr(df, period=self.settings.atr_period)
+        latest_atr = float(atr_series.iloc[-1])
+
+        ema_series = compute_ema(df["close"], period=self.settings.ema_period)
+        latest_ema = float(ema_series.iloc[-1])
+
+        prior_volumes = df["volume"].iloc[-(self.settings.volume_lookback + 1) : -1]
+        avg_vol_20 = float(prior_volumes.mean())
+
+        latest_bar = df.iloc[-1]
+        latest_close = float(latest_bar["close"])
+        latest_volume = float(latest_bar["volume"])
+
+        min_px = self.settings.min_stock_price
+        max_px = self.settings.max_stock_price
+        if (min_px > 0 and latest_close < min_px) or (max_px > 0 and latest_close > max_px):
+            return StrategyEvaluation(
+                symbol=sym,
+                triggered=False,
+                reason=f"Price ₹{latest_close:.2f} outside configured filter (₹{min_px:.0f}–₹{max_px:.0f}).",
+                has_bullish_bias=has_bullish_bias,
+                in_market_window=True,
+            )
+
+        if np.isnan(latest_vwap) or np.isnan(latest_atr) or latest_atr <= 0 or avg_vol_20 <= 0:
+            return StrategyEvaluation(
+                symbol=sym,
+                triggered=False,
+                reason="Indicators not ready (zero/NaN VWAP, ATR, or baseline volume).",
+                has_bullish_bias=has_bullish_bias,
+                in_market_window=True,
+            )
+
+        volume_ratio = latest_volume / avg_vol_20
+        volume_confirmed = volume_ratio > self.settings.volume_spike_multiplier
+
+        if direction == "BUY":
+            orb_break = latest_close > orb_high
+            vwap_aligned = latest_close > latest_vwap
+        else:
+            orb_break = latest_close < orb_low
+            vwap_aligned = latest_close < latest_vwap
+
+        setup_type: str | None = None
+        if orb_break and vwap_aligned and volume_confirmed:
+            setup_type = "ORB_BREAKOUT" if direction == "BUY" else "ORB_BREAKDOWN"
+        elif self.settings.strategy_mode == "balanced":
+            balanced_vol_ok = volume_ratio > self.settings.balanced_volume_multiplier
+            if direction == "BUY":
+                prev_extreme = float(df.iloc[-2]["high"])
+                ema_aligned = not np.isnan(latest_ema) and latest_close > latest_ema
+                broke_prev = latest_close > prev_extreme
+            else:
+                prev_extreme = float(df.iloc[-2]["low"])
+                ema_aligned = not np.isnan(latest_ema) and latest_close < latest_ema
+                broke_prev = latest_close < prev_extreme
+
+            if vwap_aligned and ema_aligned and broke_prev and balanced_vol_ok:
+                setup_type = "VWAP_TREND"
+
+        if setup_type is None:
+            kb_eval = self._evaluate_verified_kb(
+                sym=sym,
+                df=df,
+                bias=bias,
+                orb_high=orb_high,
+                orb_low=orb_low,
+                latest_vwap=latest_vwap,
+                latest_volume=latest_volume,
+                avg_vol_20=avg_vol_20,
+                volume_ratio=volume_ratio,
+                latest_atr=latest_atr,
+                latest_ema=latest_ema,
+            )
+            if kb_eval is not None:
+                return kb_eval
+
+            failed = []
+            if not orb_break:
+                op_txt = f"<= ORB high {orb_high:.2f}" if direction == "BUY" else f">= ORB low {orb_low:.2f}"
+                failed.append(f"close {latest_close:.2f} {op_txt}")
+            if not vwap_aligned:
+                op_txt = "<=" if direction == "BUY" else ">="
+                failed.append(f"close {latest_close:.2f} {op_txt} VWAP {latest_vwap:.2f}")
+            if not volume_confirmed:
+                failed.append(f"vol {volume_ratio:.2f}x <= {self.settings.volume_spike_multiplier:.2f}x")
+            return StrategyEvaluation(
+                symbol=sym,
+                triggered=False,
+                reason=f"[{direction}] Confluence not met: " + "; ".join(failed),
+                has_bullish_bias=has_bullish_bias,
+                in_market_window=True,
+                orb_breakout=orb_break,
+                above_vwap=vwap_aligned,
+                volume_confirmed=volume_confirmed,
+            )
+
+        signal = StrategySignal(
+            symbol=sym,
+            direction=direction,
+            timestamp=latest_ts,
+            entry_price=latest_close,
+            orb_high=orb_high,
+            orb_low=orb_low,
+            vwap=round(latest_vwap, 2),
+            volume=latest_volume,
+            avg_volume_20=round(avg_vol_20, 2),
+            volume_ratio=round(volume_ratio, 2),
+            atr=round(latest_atr, 4),
+            ema_20=round(latest_close if np.isnan(latest_ema) else latest_ema, 2),
+            premarket_sentiment=bias.sentiment,
+            premarket_score=bias.score,
+            catalyst=bias.catalyst,
+            setup_type=setup_type,
+        )
+        return StrategyEvaluation(
+            symbol=sym,
+            triggered=True,
+            reason=f"Triggered {direction} [{setup_type}] (mode={self.settings.strategy_mode}).",
+            signal=signal,
+            has_bullish_bias=has_bullish_bias,
+            in_market_window=True,
+            orb_breakout=orb_break,
+            above_vwap=vwap_aligned,
+            volume_confirmed=volume_confirmed,
+        )
+
+    def evaluate_candle(self, symbol: str, candles_5m: pd.DataFrame) -> StrategySignal | None:
+        """Convenience wrapper returning StrategySignal if triggered, else None."""
+        return self.evaluate_symbol(symbol, candles_5m).signal
+
+    def evaluate_watchlist(self, candles_by_symbol: Mapping[str, pd.DataFrame]) -> list[StrategySignal]:
+        """Evaluate all watchlist stocks present in candles_by_symbol."""
+        signals: list[StrategySignal] = []
+        for sym in self._watchlist:
+            df = candles_by_symbol.get(sym)
+            if df is None or df.empty:
+                continue
+            signal = self.evaluate_candle(sym, df)
+            if signal is not None:
+                signals.append(signal)
+        return signals

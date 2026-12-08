@@ -1,0 +1,61 @@
+{
+  "rss_feeds": [
+    {
+      "name": "ET Markets Stocks",
+      "url": "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"
+    },
+    {
+      "name": "ET Markets",
+      "url": "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms"
+    },
+    {
+      "name": "Livemint Markets",
+      "url": "https://www.livemint.com/rss/markets"
+    },
+    {
+      "name": "Business Standard Markets",
+      "url": "https://www.business-standard.com/rss/markets-106.rss"
+    },
+    {
+      "name": "Hindu BusinessLine Companies",
+      "url": "https://www.thehindubusinessline.com/companies/feeder/default.rss"
+    }
+  ],
+  "youtube_channels": [
+    {
+      "name": "CNBC-TV18",
+      "handle": "@CNBC-TV18"
+    },
+    {
+      "name": "ET NOW",
+      "handle": "@ETNow"
+    },
+    {
+      "name": "Moneycontrol",
+      "handle": "@moneycontrol"
+    },
+    {
+      "name": "Zee Business",
+      "handle": "@ZeeBusiness"
+    },
+    {
+      "name": "Moneycontrol Hindi",
+      "channel_id": "UCnhUiJ_-DRTP6w51LCQgJRQ"
+    },
+    {
+      "name": "Akshat Shrivastava",
+      "channel_id": "UCqW8jxh4tH1Z1sWPbkGWL4g"
+    },
+    {
+      "name": "Pranjal Kamra",
+      "handle": "@pranjalkamra"
+    }
+  ],
+  "settings": {
+    "lookback_hours": 24,
+    "max_rss_items_per_feed": 25,
+    "max_videos_per_channel": 2,
+    "max_transcript_chars": 3000,
+    "top_n": 15
+  }
+}

@@ -1,0 +1,18 @@
+[Unit]
+Description=NSE Intraday AI Helper (Read-only WebSocket & Signals)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=azureuser
+WorkingDirectory=/home/azureuser/nse-intraday-ai
+Environment=TZ=Asia/Kolkata
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/home/azureuser/nse-intraday-ai/.env
+ExecStart=/home/azureuser/nse-intraday-ai/.venv/bin/python main.py --headless
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
