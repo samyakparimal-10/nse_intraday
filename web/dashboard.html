@@ -552,6 +552,76 @@
 
     .toast.show { opacity: 1; transform: translateY(0); }
 
+    .bot-control-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      background: var(--surface-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-card);
+      padding: 12px 18px;
+      margin-bottom: 18px;
+      box-shadow: var(--shadow-soft);
+    }
+
+    .bot-status-group, .bot-action-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .dot-live {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      display: inline-block;
+      background: #9e9b95;
+    }
+
+    .dot-live.on { background: #16a34a; box-shadow: 0 0 0 4px rgba(22, 163, 74, 0.18); }
+
+    .shoonya-drawer {
+      background: var(--surface-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-card);
+      padding: 16px 20px;
+      margin-bottom: 18px;
+      display: none;
+      gap: 12px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+
+    .shoonya-drawer.open { display: flex; }
+
+    .pin-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(24, 21, 18, 0.45);
+      backdrop-filter: blur(8px);
+      display: none;
+      place-items: center;
+      z-index: 80;
+    }
+
+    .pin-overlay.open { display: grid; }
+
+    .pin-card {
+      background: var(--surface-card);
+      border-radius: var(--radius-card);
+      padding: 26px;
+      width: min(360px, 92vw);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.22);
+      display: grid;
+      gap: 14px;
+    }
+
+    .pill-btn-green { background: #15803d; color: #fff; border-color: #15803d; }
+    .pill-btn-red { background: #b91c1c; color: #fff; border-color: #b91c1c; }
+
     @media (max-width: 1120px) {
       .bento-grid { grid-template-columns: 1fr; }
       .signal-meta-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -596,6 +666,54 @@
         <span class="badge badge-soft tabular" id="lastUpdatedBadge">Loading...</span>
       </div>
     </section>
+
+    <!-- Live Cloud / Local Control Strip -->
+    <section class="bot-control-bar" aria-label="Bot Controls">
+      <div class="bot-status-group">
+        <span class="badge badge-soft">
+          <span class="dot-live" id="botDot"></span>
+          <span id="botStateText">Bot Stopped</span>
+        </span>
+        <span class="badge badge-soft" id="shoonyaStateBadge">Shoonya: Checking...</span>
+        <span class="badge badge-soft" id="dbBackendBadge">DB: SQLite</span>
+      </div>
+
+      <div class="bot-action-group">
+        <select id="botModeSelect" class="pill-btn" aria-label="Strategy mode">
+          <option value="balanced">Balanced Mode</option>
+          <option value="strict">Strict ORB Mode</option>
+        </select>
+        <button class="pill-btn" id="shoonyaDrawerBtn" type="button">🔑 Shoonya Login</button>
+        <button class="pill-btn pill-btn-green" id="botToggleBtn" type="button">▶ Start Bot</button>
+      </div>
+    </section>
+
+    <!-- Daily Shoonya OAuth Drawer (Phone & Render friendly) -->
+    <section class="shoonya-drawer" id="shoonyaDrawer">
+      <a class="pill-btn pill-btn-dark" id="shoonyaOauthLink" href="#" target="_blank" rel="noopener noreferrer">
+        1. Open Shoonya OAuth
+      </a>
+      <input
+        type="text"
+        id="shoonyaCodeInput"
+        class="search-input"
+        style="flex: 1; min-width: 240px;"
+        placeholder="2. Paste redirect URL or auth code here..."
+      />
+      <button class="pill-btn pill-btn-dark" id="shoonyaConnectBtn" type="button">Connect Today</button>
+    </section>
+
+    <!-- Optional PIN Lock Overlay when DASHBOARD_PIN is set -->
+    <div class="pin-overlay" id="pinOverlay" role="dialog" aria-modal="true" aria-labelledby="pinTitle">
+      <div class="pin-card">
+        <h2 id="pinTitle" style="margin: 0; font-size: 1.15rem;">🔒 Unlock Dashboard</h2>
+        <p style="margin: 0; font-size: 0.88rem; color: var(--ink-secondary);">
+          Enter your <code>DASHBOARD_PIN</code> to view trades and control the live bot.
+        </p>
+        <input type="password" id="pinInput" class="search-input" placeholder="Enter PIN..." />
+        <button class="pill-btn pill-btn-dark" id="pinSubmitBtn" type="button">Unlock</button>
+      </div>
+    </div>
 
     <!-- TAB 1: DAILY DESK (BENTO) -->
     <main id="tab-overview" class="view-panel active">
@@ -1304,7 +1422,11 @@
       vBody.replaceChildren();
       for (const s of kb.verified) {
         const tr = document.createElement("tr");
-        [s.name || s.strategy_id, s.direction, s.total_trades, `${s.win_rate_pct}%`, s.profit_factor, `${s.net_pnl_pct}%`].forEach((v) => {
+        const wr = s.win_rate_pct != null ? `${s.win_rate_pct}%` : (s.status || "VERIFIED");
+        const trd = s.total_trades != null ? s.total_trades : (s.timeframe || "5m");
+        const pf = s.profit_factor != null ? s.profit_factor : "—";
+        const net = s.net_pnl_pct != null ? `${s.net_pnl_pct}%` : (s.status || "ACTIVE");
+        [s.name || s.strategy_id, s.direction, trd, wr, pf, net].forEach((v) => {
           tr.appendChild(el("td", "tabular", v));
         });
         vBody.appendChild(tr);
@@ -1323,14 +1445,71 @@
       }
     }
 
+    function getStoredPin() {
+      return sessionStorage.getItem("dashboard_pin") || "";
+    }
+
+    function authHeaders(extra = {}) {
+      const pin = getStoredPin();
+      return pin ? { ...extra, "X-Dashboard-Pin": pin } : { ...extra };
+    }
+
+    function syncCsvLinks() {
+      const pin = getStoredPin();
+      const suffix = pin ? `?pin=${encodeURIComponent(pin)}` : "";
+      document.querySelectorAll('a[href^="/api/export/"]').forEach((a) => {
+        const base = a.getAttribute("href").split("?")[0];
+        a.setAttribute("href", `${base}${suffix}`);
+      });
+    }
+
+    function renderControlBar() {
+      if (!state.data) return;
+      const bot = state.data.bot || {};
+      const shoonya = state.data.shoonya_auth || {};
+      const running = Boolean(bot.running);
+
+      const dot = document.getElementById("botDot");
+      dot.classList.toggle("on", running);
+      const countTxt = bot.active_symbols && bot.active_symbols.length ? ` (${bot.active_symbols.length} active)` : "";
+      document.getElementById("botStateText").textContent = running ? `Bot Running${countTxt}` : "Bot Stopped";
+
+      const btn = document.getElementById("botToggleBtn");
+      btn.textContent = running ? "⏹ Stop Bot" : "▶ Start Bot";
+      btn.classList.toggle("pill-btn-green", !running);
+      btn.classList.toggle("pill-btn-red", running);
+
+      const shBadge = document.getElementById("shoonyaStateBadge");
+      shBadge.textContent = shoonya.authenticated
+        ? `Shoonya: Connected (${shoonya.token_date_ist || "Today"})`
+        : "Shoonya: Login Required";
+
+      const dbBadge = document.getElementById("dbBackendBadge");
+      dbBadge.textContent = bot.database_backend === "postgresql" ? "DB: Postgres (Persistent)" : "DB: Local SQLite";
+
+      if (shoonya.login_url) {
+        document.getElementById("shoonyaOauthLink").href = shoonya.login_url;
+      }
+      if (bot.mode) {
+        document.getElementById("botModeSelect").value = bot.mode;
+      }
+    }
+
     function renderAll() {
       if (!state.data) return;
+      renderControlBar();
       renderOverview();
       renderTables();
     }
 
     async function loadDashboard() {
-      const res = await fetch("/api/dashboard");
+      syncCsvLinks();
+      const res = await fetch("/api/dashboard", { headers: authHeaders() });
+      if (res.status === 401) {
+        document.getElementById("pinOverlay").classList.add("open");
+        return;
+      }
+      document.getElementById("pinOverlay").classList.remove("open");
       state.data = await res.json();
       const days = state.data.daily_summaries || [];
       if (state.selectedDate === null) {
@@ -1360,17 +1539,72 @@
 
     document.getElementById("refreshBtn").addEventListener("click", async () => {
       await loadDashboard();
-      showToast("Refreshed from signals.db");
+      showToast("Refreshed live data");
     });
 
     document.getElementById("jumpDailyBtn").addEventListener("click", () => switchTab("daily"));
 
     document.getElementById("saveReportsBtn").addEventListener("click", async () => {
-      const res = await fetch("/api/export/refresh", { method: "POST" });
+      const res = await fetch("/api/export/refresh", { method: "POST", headers: authHeaders() });
       if (res.ok) showToast("Saved daily_pnl.csv & trades_history.csv in data/reports/");
     });
 
+    document.getElementById("shoonyaDrawerBtn").addEventListener("click", () => {
+      document.getElementById("shoonyaDrawer").classList.toggle("open");
+    });
+
+    document.getElementById("shoonyaConnectBtn").addEventListener("click", async () => {
+      const code = document.getElementById("shoonyaCodeInput").value.trim();
+      if (!code) {
+        showToast("Paste your Shoonya redirect URL or auth code first");
+        return;
+      }
+      const res = await fetch("/api/auth/shoonya", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ code }),
+      });
+      const body = await res.json();
+      if (res.ok && body.ok) {
+        document.getElementById("shoonyaCodeInput").value = "";
+        document.getElementById("shoonyaDrawer").classList.remove("open");
+        showToast(body.message || "Shoonya connected for today!");
+        await loadDashboard();
+      } else {
+        showToast(body.error || "Shoonya login failed");
+      }
+    });
+
+    document.getElementById("botToggleBtn").addEventListener("click", async () => {
+      const running = Boolean(state.data && state.data.bot && state.data.bot.running);
+      const endpoint = running ? "/api/bot/stop" : "/api/bot/start";
+      const mode = document.getElementById("botModeSelect").value;
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ mode }),
+      });
+      const body = await res.json();
+      showToast(body.message || body.error || "Updated bot state");
+      if (!res.ok && String(body.message || "").includes("Shoonya")) {
+        document.getElementById("shoonyaDrawer").classList.add("open");
+      }
+      await loadDashboard();
+    });
+
+    document.getElementById("pinSubmitBtn").addEventListener("click", async () => {
+      const pin = document.getElementById("pinInput").value.trim();
+      if (!pin) return;
+      sessionStorage.setItem("dashboard_pin", pin);
+      await loadDashboard();
+    });
+
     loadDashboard();
+    setInterval(() => {
+      if (!document.getElementById("pinOverlay").classList.contains("open")) {
+        loadDashboard();
+      }
+    }, 15000);
   </script>
 </body>
 </html>

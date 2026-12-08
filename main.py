@@ -25,6 +25,7 @@ from typing import Any
 import pandas as pd
 
 from config.settings import IST, Settings
+from core.db import SignalDatabase, resolve_database_url
 from core.exporter import export_all_reports
 from core.notifier import TelegramNotifier
 from core.premarket_ai import run_premarket_pipeline
@@ -195,6 +196,16 @@ class TradingBotOrchestrator:
             output_path=self.settings.watchlist_path,
             exclude_symbols=exclude_symbols,
         )
+        if self.settings.database_url and self.settings.watchlist_path.exists():
+            try:
+                db = SignalDatabase(
+                    db_path=self.settings.signals_db_path,
+                    database_url=self.settings.database_url,
+                )
+                db.init_schema()
+                db.save_kv("watchlist_today", self.settings.watchlist_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                logger.warning("Failed persisting watchlist to DATABASE_URL: %s", exc)
         self.strategy.reload_watchlist()
         self._reserve_pool = load_reserve_pool(self.settings.watchlist_path)
         self._send_watchlist_summary(result.get("watchlist", []), today_str)
@@ -589,7 +600,10 @@ class TradingBotOrchestrator:
             report.simulated_pnl,
         )
         try:
-            export_all_reports(db_path=self.settings.signals_db_path)
+            export_all_reports(
+                db_path=self.settings.signals_db_path,
+                database_url=self.settings.database_url,
+            )
         except Exception as exc:
             logger.warning("Failed to export EOD CSV reports: %s", exc)
         self.notifier.send_eod_scorecard(report)

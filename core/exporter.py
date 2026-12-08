@@ -10,12 +10,12 @@ from __future__ import annotations
 import csv
 import io
 import logging
-import sqlite3
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
 from config.settings import Settings
+from core.db import SignalDatabase, resolve_database_url
 
 logger = logging.getLogger(__name__)
 
@@ -61,23 +61,16 @@ DAILY_CSV_COLUMNS = [
 
 
 def load_all_signals(
-    db_path: str | Path = Path("data/signals.db"),
+    db_path: str | Path | None = None,
+    database_url: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Load all rows from SQLite signals table using stored qty and net_pnl."""
-    path = Path(db_path)
-    if not path.exists():
+    """Load all rows from SQLite or PostgreSQL signals table using stored qty and net_pnl."""
+    eff_path = Path(db_path) if db_path is not None else Path("data/signals.db")
+    eff_url = database_url if database_url is not None else resolve_database_url(explicit_path=db_path)
+    db = SignalDatabase(db_path=eff_path, database_url=eff_url)
+    rows = db.fetch_signals(order_desc=True)
+    if not rows:
         return []
-
-    with sqlite3.connect(path) as conn:
-        conn.row_factory = sqlite3.Row
-        exists = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='signals'"
-        ).fetchone()
-        if not exists:
-            return []
-        rows = conn.execute(
-            "SELECT * FROM signals ORDER BY date_ist DESC, id DESC"
-        ).fetchall()
 
     result: list[dict[str, Any]] = []
     for row in rows:
@@ -89,11 +82,7 @@ def load_all_signals(
             if row["simulated_pnl"] is not None
             else 0.0
         )
-        setup_type = (
-            str(row["setup_type"])
-            if "setup_type" in row.keys() and row["setup_type"]
-            else "ORB_BREAKOUT"
-        )
+        setup_type = str(row.get("setup_type") or "ORB_BREAKOUT")
 
         result.append(
             {
@@ -188,14 +177,15 @@ def render_csv_bytes(rows: list[dict[str, Any]], columns: list[str]) -> bytes:
 
 
 def export_all_reports(
-    db_path: str | Path = Path("data/signals.db"),
+    db_path: str | Path | None = None,
     reports_dir: str | Path = DEFAULT_REPORTS_DIR,
+    database_url: str | None = None,
 ) -> dict[str, Path]:
-    """Write daily_pnl.csv and trades_history.csv from signals.db."""
+    """Write daily_pnl.csv and trades_history.csv from signals storage."""
     out_dir = Path(reports_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    signals = load_all_signals(db_path=db_path)
+    signals = load_all_signals(db_path=db_path, database_url=database_url)
     daily = compute_daily_summaries(signals)
 
     daily_path = out_dir / "daily_pnl.csv"
@@ -220,7 +210,10 @@ def _main() -> None:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
     settings = Settings.from_env()
-    paths = export_all_reports(db_path=settings.signals_db_path)
+    paths = export_all_reports(
+        db_path=settings.signals_db_path,
+        database_url=settings.database_url,
+    )
     for name, path in paths.items():
         print(f"Exported {name}: {path}")
 

@@ -168,16 +168,43 @@ class ShoonyaAuthManager:
         self.api.injectOAuthHeader(access_token, uid, account_id)
         self.api.set_credentials(access_token, uid, account_id)
 
+    def _kv_store(self) -> Any | None:
+        """Return SignalDatabase backed by DATABASE_URL when using default token cache."""
+        db_url = os.getenv("DATABASE_URL", "").strip()
+        if not db_url:
+            return None
+        if self.config.token_cache_path != Path(DEFAULT_TOKEN_CACHE):
+            return None
+        from core.db import SignalDatabase
+
+        db = SignalDatabase(db_path=self.config.token_cache_path.parent / "signals.db", database_url=db_url)
+        db.init_schema()
+        return db
+
     def _load_cached_token(self) -> TokenRecord | None:
         path = self.config.token_cache_path
-        if not path.exists():
+        raw: dict | None = None
+        if path.exists():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                logger.warning("Ignoring unreadable token cache at %s: %s", path, exc)
+                raw = None
+        elif (kv := self._kv_store()) is not None:
+            try:
+                blob = kv.load_kv("shoonya_token")
+                if blob:
+                    raw = json.loads(blob)
+            except Exception as exc:
+                logger.warning("Ignoring unreadable remote token cache: %s", exc)
+
+        if not raw:
             return None
 
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
             record = TokenRecord(**raw)
         except Exception as exc:
-            logger.warning("Ignoring unreadable token cache at %s: %s", path, exc)
+            logger.warning("Invalid cached token payload: %s", exc)
             return None
 
         if record.date_ist != self._today_ist():
@@ -196,16 +223,27 @@ class ShoonyaAuthManager:
     def _save_cached_token(self, record: TokenRecord) -> None:
         path = self.config.token_cache_path
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(asdict(record), indent=2), encoding="utf-8")
+        payload = json.dumps(asdict(record), indent=2)
+        path.write_text(payload, encoding="utf-8")
         try:
             os.chmod(path, 0o600)
         except OSError:
             pass
+        if (kv := self._kv_store()) is not None:
+            try:
+                kv.save_kv("shoonya_token", payload)
+            except Exception as exc:
+                logger.warning("Failed persisting token to DATABASE_URL: %s", exc)
 
     def clear_cached_token(self) -> None:
         """Remove cached daily token if present."""
         if self.config.token_cache_path.exists():
             self.config.token_cache_path.unlink()
+        if (kv := self._kv_store()) is not None:
+            try:
+                kv.delete_kv("shoonya_token")
+            except Exception as exc:
+                logger.warning("Failed clearing remote token: %s", exc)
 
     def validate_session(self) -> bool:
         """Verify the active session with a lightweight read-only REST call."""

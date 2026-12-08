@@ -31,6 +31,9 @@ class Settings:
     signals_db_path: Path = Path("data/signals.db")
     dedup_cache_path: Path = Path("data/alerted_today.json")
     token_cache_path: Path = Path("data/shoonya_token.json")
+    database_url: str = ""
+    dashboard_pin: str = ""
+    keepalive_url: str = ""
 
     # Strategy parameters (5-minute candles)
     timeframe: str = "5m"
@@ -71,6 +74,9 @@ class Settings:
             signals_db_path=Path(os.getenv("SIGNALS_DB_PATH", "data/signals.db")),
             dedup_cache_path=Path(os.getenv("DEDUP_CACHE_PATH", "data/alerted_today.json")),
             token_cache_path=Path(os.getenv("SHOONYA_TOKEN_CACHE", "data/shoonya_token.json")),
+            database_url=os.getenv("DATABASE_URL", "").strip(),
+            dashboard_pin=os.getenv("DASHBOARD_PIN", "").strip(),
+            keepalive_url=(os.getenv("KEEPALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/"),
             min_stock_price=float(os.getenv("MIN_STOCK_PRICE", "0")),
             stock_stale_minutes=int(os.getenv("STOCK_STALE_MINUTES", "60")),
             max_stock_price=float(os.getenv("MAX_STOCK_PRICE", "2000")),

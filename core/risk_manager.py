@@ -9,13 +9,13 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 from config.settings import IST, Settings
+from core.db import SignalDatabase, resolve_database_url
 from core.strategy import StrategySignal
 
 logger = logging.getLogger(__name__)
@@ -72,6 +72,7 @@ class RiskManager:
         self.signals_db_path = (
             Path(signals_db_path) if signals_db_path is not None else self.settings.signals_db_path
         )
+        self.database_url = resolve_database_url(explicit_path=signals_db_path, settings=self.settings)
         self.persist_dedup = persist_dedup
 
         self._lock = threading.RLock()
@@ -92,22 +93,15 @@ class RiskManager:
             except Exception as exc:
                 logger.warning("Could not read dedup cache %s: %s", self.dedup_cache_path, exc)
 
-        if self.signals_db_path.exists():
-            try:
-                with sqlite3.connect(self.signals_db_path) as conn:
-                    row = conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table' AND name='signals'"
-                    ).fetchone()
-                    if row:
-                        for sym, sig_date in conn.execute(
-                            "SELECT symbol, date_ist FROM signals"
-                        ).fetchall():
-                            if sym and sig_date:
-                                self._alerted_by_date.setdefault(str(sig_date), set()).add(
-                                    str(sym).strip().upper()
-                                )
-            except Exception as exc:
-                logger.warning("Could not inspect signals DB %s for dedup: %s", self.signals_db_path, exc)
+        db = SignalDatabase(db_path=self.signals_db_path, database_url=self.database_url)
+        try:
+            for sym, sig_date in db.fetch_symbol_date_pairs():
+                if sym and sig_date:
+                    self._alerted_by_date.setdefault(str(sig_date), set()).add(
+                        str(sym).strip().upper()
+                    )
+        except Exception as exc:
+            logger.warning("Could not inspect signals DB %s for dedup: %s", self.signals_db_path, exc)
 
     def _save_dedup_cache(self) -> None:
         if not self.persist_dedup:

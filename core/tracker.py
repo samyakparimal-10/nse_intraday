@@ -9,13 +9,14 @@ Read-only analytics only—never places orders.
 from __future__ import annotations
 
 import logging
-import sqlite3
 import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from config.settings import IST, Settings
+from core.db import SignalDatabase, resolve_database_url
 from core.risk_manager import TradePlan
 
 logger = logging.getLogger(__name__)
@@ -87,60 +88,18 @@ class SignalTracker:
     ) -> None:
         self.settings = settings or Settings()
         self.db_path = Path(db_path) if db_path is not None else self.settings.signals_db_path
+        self.database_url = resolve_database_url(explicit_path=db_path, settings=self.settings)
         self.simulated_risk_per_trade = simulated_risk_per_trade
         self._lock = threading.RLock()
         self._last_prices: dict[str, float] = {}
+        self._db = SignalDatabase(db_path=self.db_path, database_url=self.database_url)
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        return conn
-
     def _init_db(self) -> None:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS signals (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    symbol TEXT NOT NULL,
-                    direction TEXT NOT NULL,
-                    date_ist TEXT NOT NULL,
-                    signal_time_ist TEXT NOT NULL,
-                    entry_price REAL NOT NULL,
-                    stop_loss REAL NOT NULL,
-                    target_price REAL NOT NULL,
-                    risk_per_share REAL NOT NULL,
-                    reward_per_share REAL NOT NULL,
-                    atr REAL NOT NULL,
-                    vwap REAL NOT NULL,
-                    orb_high REAL NOT NULL,
-                    volume_ratio REAL NOT NULL,
-                    premarket_score REAL NOT NULL,
-                    catalyst TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'OPEN',
-                    exit_price REAL,
-                    exit_time_ist TEXT,
-                    pnl_per_share REAL,
-                    r_multiple REAL,
-                    simulated_qty INTEGER NOT NULL DEFAULT 1,
-                    simulated_pnl REAL,
-                    setup_type TEXT NOT NULL DEFAULT 'ORB_BREAKOUT',
-                    created_at_ist TEXT NOT NULL,
-                    UNIQUE(symbol, date_ist)
-                )
-                """
-            )
-            cols = {r["name"] for r in conn.execute("PRAGMA table_info(signals)").fetchall()}
-            if "setup_type" not in cols:
-                conn.execute(
-                    "ALTER TABLE signals ADD COLUMN setup_type TEXT NOT NULL DEFAULT 'ORB_BREAKOUT'"
-                )
-            conn.commit()
+        self._db.init_schema()
 
     @staticmethod
-    def _row_to_signal(row: sqlite3.Row) -> TrackedSignal:
+    def _row_to_signal(row: dict[str, Any]) -> TrackedSignal:
         return TrackedSignal(
             id=int(row["id"]),
             symbol=str(row["symbol"]),
@@ -165,7 +124,7 @@ class SignalTracker:
             r_multiple=float(row["r_multiple"]) if row["r_multiple"] is not None else None,
             simulated_qty=int(row["simulated_qty"]),
             simulated_pnl=float(row["simulated_pnl"]) if row["simulated_pnl"] is not None else None,
-            setup_type=str(row["setup_type"]) if "setup_type" in row.keys() and row["setup_type"] else "ORB_BREAKOUT",
+            setup_type=str(row.get("setup_type") or "ORB_BREAKOUT"),
         )
 
     def _compute_simulated_qty(self, entry_price: float, risk_per_share: float) -> int:
@@ -186,82 +145,52 @@ class SignalTracker:
         now_str = datetime.now(IST).isoformat(timespec="seconds")
         sim_qty = self._compute_simulated_qty(plan.entry_price, plan.risk_per_share)
 
-        with self._lock, self._connect() as conn:
-            try:
-                cur = conn.execute(
-                    """
-                    INSERT INTO signals (
-                        symbol, direction, date_ist, signal_time_ist,
-                        entry_price, stop_loss, target_price,
-                        risk_per_share, reward_per_share,
-                        atr, vwap, orb_high, volume_ratio,
-                        premarket_score, catalyst, status,
-                        simulated_qty, setup_type, created_at_ist
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        plan.symbol,
-                        plan.direction,
-                        plan.date_ist,
-                        sig_ts,
-                        plan.entry_price,
-                        plan.stop_loss,
-                        plan.target_price,
-                        plan.risk_per_share,
-                        plan.reward_per_share,
-                        plan.atr,
-                        plan.vwap,
-                        plan.orb_high,
-                        plan.volume_ratio,
-                        plan.premarket_score,
-                        plan.catalyst,
-                        STATUS_OPEN,
-                        sim_qty,
-                        plan.setup_type,
-                        now_str,
-                    ),
-                )
-                conn.commit()
-                row = conn.execute(
-                    "SELECT * FROM signals WHERE id = ?",
-                    (cur.lastrowid,),
-                ).fetchone()
-                return self._row_to_signal(row)
-            except sqlite3.IntegrityError:
-                logger.info(
-                    "Signal already logged for %s on %s; skipping duplicate DB insert.",
-                    plan.symbol,
-                    plan.date_ist,
-                )
-                return None
+        row = self._db.insert_signal(
+            (
+                plan.symbol,
+                plan.direction,
+                plan.date_ist,
+                sig_ts,
+                plan.entry_price,
+                plan.stop_loss,
+                plan.target_price,
+                plan.risk_per_share,
+                plan.reward_per_share,
+                plan.atr,
+                plan.vwap,
+                plan.orb_high,
+                plan.volume_ratio,
+                plan.premarket_score,
+                plan.catalyst,
+                STATUS_OPEN,
+                sim_qty,
+                plan.setup_type,
+                now_str,
+            )
+        )
+        if row is None:
+            logger.info(
+                "Signal already logged for %s on %s; skipping duplicate DB insert.",
+                plan.symbol,
+                plan.date_ist,
+            )
+            return None
+        return self._row_to_signal(row)
 
     def get_open_signals(self, date_ist: str | None = None) -> list[TrackedSignal]:
         """Return all OPEN signals (optionally filtered by date_ist)."""
-        with self._lock, self._connect() as conn:
-            if date_ist:
-                rows = conn.execute(
-                    "SELECT * FROM signals WHERE status = ? AND date_ist = ? ORDER BY id",
-                    (STATUS_OPEN, date_ist),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM signals WHERE status = ? ORDER BY id",
-                    (STATUS_OPEN,),
-                ).fetchall()
+        with self._lock:
+            rows = self._db.fetch_signals(status=STATUS_OPEN, date_ist=date_ist)
             return [self._row_to_signal(r) for r in rows]
 
     def get_signals_for_date(self, date_ist: str) -> list[TrackedSignal]:
         """Return all signals logged on date_ist."""
-        with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM signals WHERE date_ist = ? ORDER BY id",
-                (date_ist,),
-            ).fetchall()
+        with self._lock:
+            rows = self._db.fetch_signals(date_ist=date_ist)
             return [self._row_to_signal(r) for r in rows]
 
     def _close_signal(
         self,
-        conn: sqlite3.Connection,
         sig: TrackedSignal,
         status: str,
         exit_price: float,
@@ -273,24 +202,15 @@ class SignalTracker:
         sim_pnl = round(pnl_per_share * sig.simulated_qty, 2)
         exit_ts_str = _ensure_ist(exit_time_ist).isoformat(timespec="seconds")
 
-        conn.execute(
-            """
-            UPDATE signals
-            SET status = ?, exit_price = ?, exit_time_ist = ?,
-                pnl_per_share = ?, r_multiple = ?, simulated_pnl = ?
-            WHERE id = ?
-            """,
-            (
-                status,
-                round(exit_price, 2),
-                exit_ts_str,
-                pnl_per_share,
-                r_multiple,
-                sim_pnl,
-                sig.id,
-            ),
+        row = self._db.update_signal_close(
+            signal_id=sig.id,
+            status=status,
+            exit_price=round(exit_price, 2),
+            exit_time_ist=exit_ts_str,
+            pnl_per_share=pnl_per_share,
+            r_multiple=r_multiple,
+            simulated_pnl=sim_pnl,
         )
-        row = conn.execute("SELECT * FROM signals WHERE id = ?", (sig.id,)).fetchone()
         return self._row_to_signal(row)
 
     def on_candle(
@@ -314,12 +234,9 @@ class SignalTracker:
 
         transitions: list[TrackedSignal] = []
 
-        with self._lock, self._connect() as conn:
+        with self._lock:
             self._last_prices[sym] = float(close)
-            rows = conn.execute(
-                "SELECT * FROM signals WHERE symbol = ? AND date_ist = ? AND status = ?",
-                (sym, date_str, STATUS_OPEN),
-            ).fetchall()
+            rows = self._db.fetch_signals(status=STATUS_OPEN, date_ist=date_str, symbol=sym)
 
             for row in rows:
                 sig = self._row_to_signal(row)
@@ -329,7 +246,7 @@ class SignalTracker:
 
                 if ts_ist.time() >= self.settings.signal_cutoff:
                     transitions.append(
-                        self._close_signal(conn, sig, STATUS_EXPIRED, close, ts_ist)
+                        self._close_signal(sig, STATUS_EXPIRED, close, ts_ist)
                     )
                     continue
 
@@ -342,15 +259,12 @@ class SignalTracker:
 
                 if hit_sl:
                     transitions.append(
-                        self._close_signal(conn, sig, STATUS_SL_HIT, sig.stop_loss, ts_ist)
+                        self._close_signal(sig, STATUS_SL_HIT, sig.stop_loss, ts_ist)
                     )
                 elif hit_target:
                     transitions.append(
-                        self._close_signal(conn, sig, STATUS_TARGET_HIT, sig.target_price, ts_ist)
+                        self._close_signal(sig, STATUS_TARGET_HIT, sig.target_price, ts_ist)
                     )
-
-            if transitions:
-                conn.commit()
 
         return transitions
 
@@ -378,21 +292,14 @@ class SignalTracker:
             price_lookup.update({k.upper(): float(v) for k, v in last_prices.items()})
 
         expired: list[TrackedSignal] = []
-        with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM signals WHERE date_ist = ? AND status = ? ORDER BY id",
-                (target_date, STATUS_OPEN),
-            ).fetchall()
-
+        with self._lock:
+            rows = self._db.fetch_signals(status=STATUS_OPEN, date_ist=target_date)
             for row in rows:
                 sig = self._row_to_signal(row)
                 exit_px = price_lookup.get(sig.symbol, sig.entry_price)
                 expired.append(
-                    self._close_signal(conn, sig, STATUS_EXPIRED, exit_px, current)
+                    self._close_signal(sig, STATUS_EXPIRED, exit_px, current)
                 )
-
-            if expired:
-                conn.commit()
 
         return expired
 

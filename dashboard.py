@@ -1,25 +1,36 @@
-"""Local Web Dashboard & Excel/CSV Server for NSE Intraday AI Helper.
+"""Web Dashboard, Bot Control Plane & CSV Server for NSE Intraday AI Helper.
 
-Serves a Bento-style trading desk dashboard at http://127.0.0.1:8000 reading
-live data from data/signals.db, data/watchlist_today.json, and knowledge_base/,
-with 1-click Excel-compatible CSV exports.
+Works identically both locally (`http://127.0.0.1:8000`) and as a single Render
+Free Web Service (`0.0.0.0:$PORT`) with:
+  - Live Start / Stop switch managing TradingBotOrchestrator in a background thread
+  - Phone-friendly Shoonya daily OAuth login (`GET /shoonya/callback` + `POST /api/auth/shoonya`)
+  - Optional PIN lock (`DASHBOARD_PIN` env var) for public deployments
+  - Market-hours Render keep-alive ping on `/health` (Mon–Fri 08:40–15:35 IST)
+  - Optional PostgreSQL (`DATABASE_URL`) persistence for P&L & Shoonya tokens
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import hmac
 import json
 import logging
+import os
+import threading
 import webbrowser
-from datetime import datetime
+from dataclasses import replace
+from datetime import datetime, time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
+
+import requests
 
 from config.settings import IST, Settings
+from core.db import SignalDatabase, is_postgres_url, resolve_database_url
 from core.exporter import (
     DAILY_CSV_COLUMNS,
     TRADES_CSV_COLUMNS,
@@ -28,13 +39,199 @@ from core.exporter import (
     load_all_signals,
     render_csv_bytes,
 )
+from core.shoonya_auth import ShoonyaAuthManager, ShoonyaConfig, mask_token
+from core.silent_tester import load_kb_strategies
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_HTML_PATH = Path("web/dashboard.html")
+DEFAULT_KB_MD_PATH = Path("knowledge_base.md")
 DEFAULT_KB_REGISTRY = Path("knowledge_base/registry.json")
-DEFAULT_KB_REJECTED = Path("knowledge_base/rejected_log.csv")
+DEFAULT_KB_REJECTED = Path("rejected_log.csv")
+DEFAULT_KB_LEGACY_REJECTED = Path("knowledge_base/rejected_log.csv")
 DEFAULT_KB_INBOX = Path("knowledge_base/inbox")
+
+KEEPALIVE_START_TIME = time(8, 40)
+KEEPALIVE_STOP_TIME = time(15, 35)
+KEEPALIVE_INTERVAL_SECONDS = 240.0
+
+
+def _shoonya_auth_snapshot() -> dict[str, Any]:
+    """Inspect Shoonya daily OAuth readiness safely without blocking or network calls."""
+    snapshot: dict[str, Any] = {
+        "configured": False,
+        "authenticated": False,
+        "login_url": "",
+        "uid_masked": "",
+        "token_date_ist": "",
+        "token_preview": "",
+    }
+    try:
+        cfg = ShoonyaConfig.from_env()
+        mgr = ShoonyaAuthManager(cfg)
+        snapshot["configured"] = True
+        snapshot["login_url"] = mgr.get_oauth_login_url()
+        snapshot["uid_masked"] = mask_token(cfg.uid)
+        cached = mgr._load_cached_token()
+        if cached is not None:
+            snapshot["authenticated"] = True
+            snapshot["token_date_ist"] = cached.date_ist
+            snapshot["token_preview"] = mask_token(cached.access_token)
+    except Exception as exc:
+        logger.debug("Shoonya snapshot unavailable: %s", exc)
+    return snapshot
+
+
+class BotController:
+    """Thread-safe lifecycle controller for TradingBotOrchestrator + keep-alive ping."""
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.base_settings = settings or Settings.from_env()
+        self._lock = threading.RLock()
+        self._bot: Any = None
+        self._thread: threading.Thread | None = None
+        self._started_at_ist: str = ""
+        self._mode: str = self.base_settings.strategy_mode
+        self._last_error: str = ""
+
+        self._keepalive_stop = threading.Event()
+        self._keepalive_thread: threading.Thread | None = None
+        self._last_keepalive_ist: str = ""
+        self._keepalive_count: int = 0
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def start(self, mode: str = "balanced", exclude_previous: bool = False) -> tuple[bool, str]:
+        """Start the live trading orchestrator in a background thread."""
+        clean_mode = mode if mode in ("strict", "balanced") else "balanced"
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return True, "Bot is already running."
+
+            auth_info = _shoonya_auth_snapshot()
+            if not auth_info["configured"]:
+                return False, "Missing Shoonya API keys in environment."
+            if not auth_info["authenticated"] and not os.getenv("SHOONYA_AUTH_CODE", "").strip():
+                return (
+                    False,
+                    "Shoonya daily login required. Click 'Shoonya Login', authorize in browser, and paste the code.",
+                )
+
+            from main import TradingBotOrchestrator
+
+            run_settings = replace(self.base_settings, strategy_mode=clean_mode)
+            bot = TradingBotOrchestrator(settings=run_settings, headless=True)
+            self._bot = bot
+            self._mode = clean_mode
+            self._last_error = ""
+            self._started_at_ist = datetime.now(IST).isoformat(timespec="seconds")
+
+            def _runner() -> None:
+                try:
+                    bot.run_once_now(force_premarket=True, exclude_previous=exclude_previous)
+                except Exception as exc:
+                    logger.exception("Background bot runner stopped with error: %s", exc)
+                    with self._lock:
+                        self._last_error = str(exc)
+
+            self._thread = threading.Thread(
+                target=_runner,
+                name="bot-orchestrator",
+                daemon=True,
+            )
+            self._thread.start()
+            self._ensure_keepalive_thread()
+            return True, f"Bot started in {clean_mode} mode."
+
+    def stop(self) -> tuple[bool, str]:
+        """Signal the active bot thread to stop cleanly."""
+        with self._lock:
+            bot = self._bot
+            running = self._thread is not None and self._thread.is_alive()
+            if bot is not None:
+                bot.request_stop()
+            self._keepalive_stop.set()
+            return True, ("Bot stop requested." if running else "Bot is already stopped.")
+
+    def _ensure_keepalive_thread(self) -> None:
+        keep_url = (self.base_settings.keepalive_url or "").strip().rstrip("/")
+        if not keep_url:
+            return
+        if self._keepalive_thread is not None and self._keepalive_thread.is_alive():
+            return
+
+        self._keepalive_stop.clear()
+
+        def _ping_loop() -> None:
+            from main import is_trading_day
+
+            health_url = f"{keep_url}/health"
+            logger.info("Render market-hours keep-alive started -> %s", health_url)
+            while not self._keepalive_stop.wait(KEEPALIVE_INTERVAL_SECONDS):
+                if not self.is_running:
+                    break
+                now_ist = datetime.now(IST)
+                if not is_trading_day(now_ist):
+                    continue
+                if not (KEEPALIVE_START_TIME <= now_ist.time() < KEEPALIVE_STOP_TIME):
+                    continue
+                try:
+                    requests.get(health_url, timeout=10)
+                    with self._lock:
+                        self._last_keepalive_ist = now_ist.isoformat(timespec="seconds")
+                        self._keepalive_count += 1
+                except Exception as exc:
+                    logger.debug("Keep-alive ping error: %s", exc)
+
+        self._keepalive_thread = threading.Thread(
+            target=_ping_loop,
+            name="render-keepalive",
+            daemon=True,
+        )
+        self._keepalive_thread.start()
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            running = self._thread is not None and self._thread.is_alive()
+            active_syms: list[str] = []
+            if running and self._bot is not None:
+                try:
+                    active_syms = sorted(self._bot.strategy.watchlist.keys())
+                except Exception:
+                    active_syms = []
+            return {
+                "running": running,
+                "mode": self._mode,
+                "started_at_ist": self._started_at_ist if running else "",
+                "last_error": self._last_error,
+                "active_symbols": active_syms,
+                "database_backend": "postgresql" if is_postgres_url(self.base_settings.database_url) else "sqlite",
+                "keepalive_url": self.base_settings.keepalive_url,
+                "keepalive_active": self._keepalive_thread is not None and self._keepalive_thread.is_alive(),
+                "last_keepalive_ist": self._last_keepalive_ist,
+                "keepalive_count": self._keepalive_count,
+            }
+
+
+def _restore_watchlist_from_db(cfg: Settings) -> dict[str, Any] | None:
+    """Restore cached watchlist_today JSON from PostgreSQL if ephemeral local file is absent."""
+    if not is_postgres_url(cfg.database_url):
+        return None
+    try:
+        db = SignalDatabase(db_path=cfg.signals_db_path, database_url=cfg.database_url)
+        blob = db.load_kv("watchlist_today")
+        if not blob:
+            return None
+        parsed = json.loads(blob)
+        cfg.watchlist_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg.watchlist_path.write_text(blob, encoding="utf-8")
+        return parsed
+    except Exception as exc:
+        logger.debug("Could not restore watchlist from Postgres: %s", exc)
+        return None
 
 
 def build_dashboard_payload(
@@ -42,40 +239,66 @@ def build_dashboard_payload(
     kb_registry_path: Path = DEFAULT_KB_REGISTRY,
     kb_rejected_path: Path = DEFAULT_KB_REJECTED,
     kb_inbox_dir: Path = DEFAULT_KB_INBOX,
+    kb_md_path: Path = DEFAULT_KB_MD_PATH,
+    controller: BotController | None = None,
 ) -> dict[str, Any]:
     """Assemble live JSON payload for the web dashboard."""
     cfg = settings or Settings.from_env()
-    signals = load_all_signals(db_path=cfg.signals_db_path)
+    db_url = resolve_database_url(settings=cfg)
+    signals = load_all_signals(db_path=cfg.signals_db_path, database_url=db_url)
     daily_summaries = compute_daily_summaries(signals)
 
-    watchlist_data: dict[str, Any] = {"date_ist": "", "provider": "", "items": []}
+    watchlist_data: dict[str, Any] = {"date_ist": "", "provider": "", "items": [], "reserve_count": 0}
+    raw_wl: dict[str, Any] | None = None
     if cfg.watchlist_path.exists():
         try:
             raw_wl = json.loads(cfg.watchlist_path.read_text(encoding="utf-8"))
-            watchlist_data = {
-                "date_ist": raw_wl.get("date_ist", ""),
-                "provider": raw_wl.get("provider", ""),
-                "model": raw_wl.get("model", ""),
-                "items": raw_wl.get("watchlist", []),
-            }
         except Exception as exc:
             logger.warning("Could not parse watchlist JSON: %s", exc)
+    else:
+        raw_wl = _restore_watchlist_from_db(cfg)
+
+    if isinstance(raw_wl, dict):
+        watchlist_data = {
+            "date_ist": raw_wl.get("date_ist", ""),
+            "provider": raw_wl.get("provider", ""),
+            "model": raw_wl.get("model", ""),
+            "items": raw_wl.get("watchlist", []),
+            "reserve_count": len(raw_wl.get("reserve_pool") or []),
+        }
 
     verified: list[dict[str, Any]] = []
+    md_path = cfg.knowledge_base_path if hasattr(cfg, "knowledge_base_path") else kb_md_path
+    if md_path.exists():
+        for kb_s in load_kb_strategies(kb_path=md_path):
+            if kb_s.status in ("VERIFIED", "NEEDS_TUNING", "TESTING"):
+                verified.append(
+                    {
+                        "strategy_id": kb_s.strategy_id,
+                        "name": kb_s.name,
+                        "status": kb_s.status,
+                        "direction": kb_s.direction,
+                        "timeframe": "5m",
+                    }
+                )
     if kb_registry_path.exists():
         try:
             reg = json.loads(kb_registry_path.read_text(encoding="utf-8"))
-            verified = reg.get("strategies", [])
+            seen = {v["strategy_id"] for v in verified}
+            for item in reg.get("strategies", []):
+                if item.get("strategy_id") not in seen:
+                    verified.append({**item, "status": "VERIFIED"})
         except Exception:
-            verified = []
+            pass
 
     rejected: list[dict[str, Any]] = []
-    if kb_rejected_path.exists():
-        try:
-            with kb_rejected_path.open(encoding="utf-8") as fh:
-                rejected = list(csv.DictReader(fh))
-        except Exception:
-            rejected = []
+    for rej_file in (kb_rejected_path, DEFAULT_KB_LEGACY_REJECTED):
+        if rej_file.exists():
+            try:
+                with rej_file.open(encoding="utf-8") as fh:
+                    rejected.extend(list(csv.DictReader(fh)))
+            except Exception:
+                pass
 
     inbox_count = 0
     if kb_inbox_dir.exists():
@@ -90,7 +313,21 @@ def build_dashboard_payload(
             "intraday_leverage": cfg.intraday_leverage,
             "buying_power": round(cfg.max_capital_per_trade * cfg.intraday_leverage, 2),
             "max_stock_price": cfg.max_stock_price,
+            "pin_required": bool(cfg.dashboard_pin),
         },
+        "bot": controller.get_status() if controller is not None else {
+            "running": False,
+            "mode": cfg.strategy_mode,
+            "started_at_ist": "",
+            "last_error": "",
+            "active_symbols": [],
+            "database_backend": "postgresql" if is_postgres_url(cfg.database_url) else "sqlite",
+            "keepalive_url": cfg.keepalive_url,
+            "keepalive_active": False,
+            "last_keepalive_ist": "",
+            "keepalive_count": 0,
+        },
+        "shoonya_auth": _shoonya_auth_snapshot(),
         "signals": signals,
         "daily_summaries": daily_summaries,
         "watchlist": watchlist_data,
@@ -108,8 +345,10 @@ def make_handler(
     kb_registry_path: Path = DEFAULT_KB_REGISTRY,
     kb_rejected_path: Path = DEFAULT_KB_REJECTED,
     kb_inbox_dir: Path = DEFAULT_KB_INBOX,
+    controller: BotController | None = None,
 ) -> type[BaseHTTPRequestHandler]:
-    """Create a request handler bound to configured data paths."""
+    """Create a request handler bound to configured data paths & bot controller."""
+    bot_ctrl = controller or BotController(settings=settings)
 
     class DashboardHandler(BaseHTTPRequestHandler):
         def _send_bytes(
@@ -129,8 +368,83 @@ def make_handler(
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
+            self._send_bytes(
+                json.dumps(payload).encode("utf-8"),
+                "application/json; charset=utf-8",
+                status=status,
+            )
+
+        def _read_json_body(self) -> dict[str, Any]:
+            headers = getattr(self, "headers", None)
+            if not headers:
+                return {}
+            try:
+                length = int(headers.get("Content-Length", "0") or "0")
+            except (TypeError, ValueError):
+                length = 0
+            if length <= 0 or not hasattr(self, "rfile") or self.rfile is None:
+                return {}
+            raw = self.rfile.read(min(length, 65536))
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                return {}
+
+        def _check_pin(self) -> bool:
+            expected = settings.dashboard_pin
+            if not expected:
+                return True
+            headers = getattr(self, "headers", None) or {}
+            provided = str(headers.get("X-Dashboard-Pin", "")).strip()
+            if not provided:
+                qs = parse_qs(urlparse(self.path).query)
+                provided = (qs.get("pin") or [""])[0].strip()
+            if provided and hmac.compare_digest(provided, expected):
+                return True
+            self._send_json(
+                {"error": "Valid Dashboard PIN required.", "pin_required": True},
+                status=HTTPStatus.UNAUTHORIZED,
+            )
+            return False
+
         def do_GET(self) -> None:
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            if path == "/health":
+                self._send_json(
+                    {
+                        "status": "ok",
+                        "bot_running": bot_ctrl.is_running,
+                        "time_ist": datetime.now(IST).isoformat(timespec="seconds"),
+                    }
+                )
+                return
+
+            if path == "/shoonya/callback":
+                qs = parse_qs(parsed.query)
+                code = (qs.get("code") or [""])[0].strip()
+                if not code:
+                    self._send_bytes(b"Missing OAuth code parameter.", "text/plain; charset=utf-8", HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    mgr = ShoonyaAuthManager(ShoonyaConfig.from_env())
+                    mgr.login_with_auth_code(code)
+                    self._send_bytes(
+                        b"Redirecting back to dashboard...",
+                        "text/plain; charset=utf-8",
+                        status=HTTPStatus.FOUND,
+                        extra_headers={"Location": "/?shoonya=ok"},
+                    )
+                except Exception as exc:
+                    self._send_bytes(
+                        f"Shoonya OAuth login failed: {exc}".encode("utf-8"),
+                        "text/plain; charset=utf-8",
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                return
 
             if path == "/" or path == "/index.html":
                 if not html_path.exists():
@@ -139,21 +453,35 @@ def make_handler(
                 self._send_bytes(html_path.read_bytes(), "text/html; charset=utf-8")
                 return
 
+            if path == "/api/bot/status":
+                if not self._check_pin():
+                    return
+                self._send_json(
+                    {
+                        "bot": bot_ctrl.get_status(),
+                        "shoonya_auth": _shoonya_auth_snapshot(),
+                    }
+                )
+                return
+
             if path == "/api/dashboard":
+                if not self._check_pin():
+                    return
                 payload = build_dashboard_payload(
                     settings=settings,
                     kb_registry_path=kb_registry_path,
                     kb_rejected_path=kb_rejected_path,
                     kb_inbox_dir=kb_inbox_dir,
+                    controller=bot_ctrl,
                 )
-                self._send_bytes(
-                    json.dumps(payload).encode("utf-8"),
-                    "application/json; charset=utf-8",
-                )
+                self._send_json(payload)
                 return
 
             if path == "/api/export/daily.csv":
-                signals = load_all_signals(db_path=settings.signals_db_path)
+                if not self._check_pin():
+                    return
+                db_url = resolve_database_url(settings=settings)
+                signals = load_all_signals(db_path=settings.signals_db_path, database_url=db_url)
                 daily = compute_daily_summaries(signals)
                 csv_bytes = render_csv_bytes(daily, DAILY_CSV_COLUMNS)
                 self._send_bytes(
@@ -164,7 +492,10 @@ def make_handler(
                 return
 
             if path == "/api/export/trades.csv":
-                signals = load_all_signals(db_path=settings.signals_db_path)
+                if not self._check_pin():
+                    return
+                db_url = resolve_database_url(settings=settings)
+                signals = load_all_signals(db_path=settings.signals_db_path, database_url=db_url)
                 csv_bytes = render_csv_bytes(signals, TRADES_CSV_COLUMNS)
                 self._send_bytes(
                     csv_bytes,
@@ -177,12 +508,55 @@ def make_handler(
 
         def do_POST(self) -> None:
             path = urlparse(self.path).path
+
             if path == "/api/export/refresh":
-                paths = export_all_reports(db_path=settings.signals_db_path)
-                self._send_bytes(
-                    json.dumps({k: str(v) for k, v in paths.items()}).encode("utf-8"),
-                    "application/json; charset=utf-8",
+                if not self._check_pin():
+                    return
+                db_url = resolve_database_url(settings=settings)
+                paths = export_all_reports(db_path=settings.signals_db_path, database_url=db_url)
+                self._send_json({k: str(v) for k, v in paths.items()})
+                return
+
+            if path == "/api/auth/shoonya":
+                if not self._check_pin():
+                    return
+                body = self._read_json_body()
+                raw_code = str(body.get("code", "")).strip()
+                if not raw_code:
+                    self._send_json({"error": "Paste Shoonya auth code or redirect URL."}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    mgr = ShoonyaAuthManager(ShoonyaConfig.from_env())
+                    rec = mgr.login_with_auth_code(raw_code)
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "message": f"Shoonya connected for {rec.date_ist}.",
+                            "shoonya_auth": _shoonya_auth_snapshot(),
+                        }
+                    )
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/bot/start":
+                if not self._check_pin():
+                    return
+                body = self._read_json_body()
+                mode = str(body.get("mode", "balanced"))
+                exclude_prev = bool(body.get("exclude_previous", False))
+                ok, msg = bot_ctrl.start(mode=mode, exclude_previous=exclude_prev)
+                self._send_json(
+                    {"ok": ok, "message": msg, "bot": bot_ctrl.get_status()},
+                    status=HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST,
                 )
+                return
+
+            if path == "/api/bot/stop":
+                if not self._check_pin():
+                    return
+                ok, msg = bot_ctrl.stop()
+                self._send_json({"ok": ok, "message": msg, "bot": bot_ctrl.get_status()})
                 return
 
             self._send_bytes(b"Not Found", "text/plain; charset=utf-8", HTTPStatus.NOT_FOUND)
@@ -198,9 +572,11 @@ def create_server(
     port: int = 8000,
     settings: Settings | None = None,
     html_path: Path = DEFAULT_HTML_PATH,
+    controller: BotController | None = None,
 ) -> ThreadingHTTPServer:
     cfg = settings or Settings.from_env()
-    handler = make_handler(settings=cfg, html_path=html_path)
+    ctrl = controller or BotController(settings=cfg)
+    handler = make_handler(settings=cfg, html_path=html_path, controller=ctrl)
     return ThreadingHTTPServer((host, port), handler)
 
 
@@ -210,16 +586,21 @@ def _main() -> None:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
 
+    env_port = os.getenv("PORT")
+    default_port = int(env_port) if env_port else 8000
+    default_host = "0.0.0.0" if (env_port or os.getenv("RENDER")) else "127.0.0.1"
+
     parser = argparse.ArgumentParser(description="Start the NSE Intraday AI Web Dashboard.")
-    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
-    parser.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000).")
+    parser.add_argument("--host", default=default_host, help=f"Bind host (default: {default_host}).")
+    parser.add_argument("--port", type=int, default=default_port, help=f"Bind port (default: {default_port}).")
     parser.add_argument("--open", action="store_true", help="Open the dashboard in your default browser.")
     args = parser.parse_args()
 
     settings = Settings.from_env()
-    export_all_reports(db_path=settings.signals_db_path)
+    export_all_reports(db_path=settings.signals_db_path, database_url=settings.database_url)
 
-    server = create_server(host=args.host, port=args.port, settings=settings)
+    controller = BotController(settings=settings)
+    server = create_server(host=args.host, port=args.port, settings=settings, controller=controller)
     url = f"http://{args.host}:{args.port}"
     print(f"NSE Intraday AI Dashboard running at {url} (Ctrl+C to stop)")
     if args.open:
@@ -233,6 +614,7 @@ def _main() -> None:
     except KeyboardInterrupt:
         print("\nDashboard stopped.")
     finally:
+        controller.stop()
         server.server_close()
 
 
