@@ -656,6 +656,63 @@
       outline-offset: 2px;
     }
 
+    .log-health-strip {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+
+    .log-console {
+      background: #141413;
+      color: #e7e5e4;
+      border-radius: 16px;
+      padding: 14px 16px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+      font-size: 0.8rem;
+      line-height: 1.5;
+      max-height: 540px;
+      overflow-y: auto;
+      border: 1px solid #292524;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .log-row {
+      display: grid;
+      grid-template-columns: 74px 74px 140px 1fr;
+      gap: 10px;
+      align-items: start;
+      padding: 4px 6px;
+      border-radius: 6px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .log-row:hover { background: rgba(255, 255, 255, 0.04); }
+    .log-ts { color: #a8a29e; }
+    .log-src { color: #93c5fd; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .log-msg { color: #f5f5f4; }
+    .log-lvl {
+      font-weight: 700;
+      font-size: 0.72rem;
+      padding: 1px 6px;
+      border-radius: 999px;
+      text-align: center;
+      width: fit-content;
+    }
+    .log-lvl-INFO { background: rgba(59, 130, 246, 0.18); color: #93c5fd; }
+    .log-lvl-WARNING { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
+    .log-lvl-ERROR, .log-lvl-CRITICAL { background: rgba(239, 68, 68, 0.25); color: #fca5a5; }
+
+    @media (max-width: 780px) {
+      .log-row {
+        grid-template-columns: 68px 68px 1fr;
+      }
+      .log-src { display: none; }
+    }
+
     .pin-overlay {
       position: fixed;
       inset: 0;
@@ -702,6 +759,7 @@
         <button class="nav-tab" data-tab="trades">Trade Ledger</button>
         <button class="nav-tab" data-tab="watchlist">AI Watchlist</button>
         <button class="nav-tab" data-tab="kb">Strategy Lab</button>
+        <button class="nav-tab" data-tab="logs">Bot Logs</button>
       </nav>
 
       <div class="topbar-actions">
@@ -1062,6 +1120,48 @@
         </div>
       </div>
     </section>
+
+    <!-- TAB 6: LIVE BOT LOGS & RUNTIME HEALTH -->
+    <section id="tab-logs" class="view-panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Live Bot Logs &amp; Health</h2>
+            <p class="muted-caption" style="margin-top:4px;">Real-time runner output, 5m candle evaluations, WebSocket status, and keep-alive pings.</p>
+          </div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+            <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 0.85rem; color: var(--ink-secondary);">
+              <input type="checkbox" id="logAutoRefresh" checked />
+              Auto-refresh (4s)
+            </label>
+            <button class="pill-btn" id="refreshLogsBtn" type="button">↻ Refresh Logs</button>
+            <button class="pill-btn" id="clearLogsBtn" type="button">Clear View</button>
+          </div>
+        </div>
+
+        <div class="log-health-strip">
+          <span class="badge badge-soft tabular" id="logHealthState">Status: Checking...</span>
+          <span class="badge badge-soft tabular" id="logHealthStarted">Started: —</span>
+          <span class="badge badge-soft tabular" id="logHealthKeepalive">Keep-alive: 0 pings</span>
+          <span class="badge badge-soft tabular" id="logHealthSymbols">Watched: 0 stocks</span>
+        </div>
+
+        <div class="shoonya-error-box" id="logLastErrorBox" role="alert" style="margin-bottom: 12px;"></div>
+
+        <div class="filter-row">
+          <input type="search" id="logSearchInput" class="search-input" placeholder="Filter logs by symbol, ORB, VWAP, or error..." />
+          <select id="logLevelSelect" class="select-pill" aria-label="Log severity filter">
+            <option value="ALL">All Levels</option>
+            <option value="WARNING">Warnings &amp; Errors</option>
+            <option value="ERROR">Errors Only</option>
+          </select>
+        </div>
+
+        <div class="log-console" id="botLogStream" aria-live="polite">
+          <div style="color: #a8a29e;">Open this tab after starting the bot to stream live logs...</div>
+        </div>
+      </div>
+    </section>
   </div>
 
   <div class="toast" id="toast"></div>
@@ -1073,6 +1173,11 @@
       activeTab: "overview",
       search: "",
       statusFilter: "ALL",
+      logs: [],
+      logSinceSeq: 0,
+      logLatestSeq: 0,
+      logSearch: "",
+      logLevel: "ALL",
     };
 
     const inrFmt = new Intl.NumberFormat("en-IN", {
@@ -1119,6 +1224,9 @@
       if (targetBtn) targetBtn.classList.add("active");
       state.activeTab = tabName;
       document.getElementById(`tab-${tabName}`).classList.add("active");
+      if (tabName === "logs") {
+        loadBotLogs();
+      }
     }
 
     function selectDate(dateStr) {
@@ -1742,6 +1850,104 @@
       if (!pin) return;
       sessionStorage.setItem("dashboard_pin", pin);
       await loadDashboard();
+      if (state.activeTab === "logs") {
+        await loadBotLogs();
+      }
+    });
+
+    function renderBotLogs(bot) {
+      if (bot) {
+        const running = Boolean(bot.running);
+        const syms = Array.isArray(bot.active_symbols) ? bot.active_symbols.length : 0;
+        document.getElementById("logHealthState").textContent = running ? "Status: Running Live" : "Status: Stopped";
+        document.getElementById("logHealthStarted").textContent = `Started: ${bot.started_at_ist ? bot.started_at_ist.slice(11, 19) + " IST" : "—"}`;
+        const pingCount = Number(bot.keepalive_count || 0);
+        const lastPing = bot.last_keepalive_ist ? ` (${bot.last_keepalive_ist.slice(11, 16)})` : "";
+        document.getElementById("logHealthKeepalive").textContent = `Keep-alive: ${pingCount} pings${lastPing}`;
+        document.getElementById("logHealthSymbols").textContent = `Watched: ${syms} stocks`;
+
+        const errBox = document.getElementById("logLastErrorBox");
+        if (bot.last_error) {
+          errBox.textContent = `Last Runner Error: ${bot.last_error}`;
+          errBox.classList.add("visible");
+        } else {
+          errBox.textContent = "";
+          errBox.classList.remove("visible");
+        }
+      }
+
+      const stream = document.getElementById("botLogStream");
+      const wasNearBottom = stream.scrollHeight - stream.scrollTop - stream.clientHeight < 60;
+      const q = state.logSearch.toLowerCase();
+      const filtered = state.logs.filter((entry) => {
+        if (!q) return true;
+        return (
+          String(entry.message || "").toLowerCase().includes(q) ||
+          String(entry.logger || "").toLowerCase().includes(q) ||
+          String(entry.level || "").toLowerCase().includes(q)
+        );
+      });
+
+      stream.replaceChildren();
+      if (!filtered.length) {
+        const empty = el("div", "", state.logs.length ? "No log lines match your current filter." : "No log lines captured yet. Click ▶ Start Bot or trigger an action.");
+        empty.style.color = "#a8a29e";
+        stream.appendChild(empty);
+        return;
+      }
+
+      for (const entry of filtered) {
+        const row = el("div", "log-row");
+        row.appendChild(el("span", "log-ts tabular", entry.time_ist || ""));
+        row.appendChild(el("span", `log-lvl log-lvl-${entry.level || "INFO"}`, entry.level || "INFO"));
+        row.appendChild(el("span", "log-src", entry.logger || "root"));
+        row.appendChild(el("span", "log-msg", entry.message || ""));
+        stream.appendChild(row);
+      }
+
+      if (wasNearBottom) {
+        stream.scrollTop = stream.scrollHeight;
+      }
+    }
+
+    async function loadBotLogs() {
+      const qs = new URLSearchParams({
+        limit: "250",
+        level: state.logLevel || "ALL",
+        since: String(state.logSinceSeq || 0),
+      });
+      const res = await fetch(`/api/logs?${qs.toString()}`, { headers: authHeaders() });
+      if (res.status === 401) {
+        document.getElementById("pinOverlay").classList.add("open");
+        return;
+      }
+      if (!res.ok) return;
+      const payload = await res.json();
+      state.logs = Array.isArray(payload.logs) ? payload.logs : [];
+      state.logLatestSeq = Number(payload.latest_seq || 0);
+      renderBotLogs(payload.bot);
+    }
+
+    document.getElementById("refreshLogsBtn").addEventListener("click", async () => {
+      await loadBotLogs();
+      showToast("Refreshed bot logs");
+    });
+
+    document.getElementById("clearLogsBtn").addEventListener("click", () => {
+      state.logSinceSeq = state.logLatestSeq;
+      state.logs = [];
+      renderBotLogs(null);
+      showToast("Cleared displayed log view");
+    });
+
+    document.getElementById("logSearchInput").addEventListener("input", (e) => {
+      state.logSearch = e.target.value.trim();
+      renderBotLogs(null);
+    });
+
+    document.getElementById("logLevelSelect").addEventListener("change", (e) => {
+      state.logLevel = e.target.value;
+      loadBotLogs();
     });
 
     loadDashboard();
@@ -1750,6 +1956,15 @@
         loadDashboard();
       }
     }, 15000);
+    setInterval(() => {
+      if (
+        state.activeTab === "logs" &&
+        document.getElementById("logAutoRefresh").checked &&
+        !document.getElementById("pinOverlay").classList.contains("open")
+      ) {
+        loadBotLogs();
+      }
+    }, 4000);
   </script>
 </body>
 </html>

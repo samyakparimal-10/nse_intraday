@@ -17,8 +17,10 @@ import hmac
 import json
 import logging
 import os
+import re
 import threading
 import webbrowser
+from collections import deque
 from dataclasses import replace
 from datetime import datetime, time
 from http import HTTPStatus
@@ -54,6 +56,93 @@ DEFAULT_KB_INBOX = Path("knowledge_base/inbox")
 KEEPALIVE_START_TIME = time(8, 40)
 KEEPALIVE_STOP_TIME = time(15, 35)
 KEEPALIVE_INTERVAL_SECONDS = 240.0
+
+_LOG_REDACT_PATTERNS = (
+    (re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)([^@\s]+)(@)"), r"\1***\3"),
+    (re.compile(r"((?:code|token|jKey|apikey|api_key|password|pin)=)([^&\s'\"]+)", re.IGNORECASE), r"\1***"),
+    (re.compile(r"(bot\d+:)([A-Za-z0-9_-]{12,})"), r"\1***"),
+    (re.compile(r"(Bearer\s+)([A-Za-z0-9._-]+)", re.IGNORECASE), r"\1***"),
+)
+
+
+def _sanitize_log_message(message: str) -> str:
+    """Mask URLs credentials, OAuth codes, and bot tokens before exposing logs in UI."""
+    cleaned = message
+    for pattern, repl in _LOG_REDACT_PATTERNS:
+        cleaned = pattern.sub(repl, cleaned)
+    return cleaned
+
+
+class DashboardLogBuffer(logging.Handler):
+    """Thread-safe bounded in-memory ring buffer capturing recent bot & server logs."""
+
+    def __init__(self, maxlen: int = 400) -> None:
+        super().__init__(level=logging.INFO)
+        self._lock = threading.Lock()
+        self._entries: deque[dict[str, Any]] = deque(maxlen=maxlen)
+        self._seq = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = record.getMessage()
+            if record.exc_info and not msg.endswith("\n"):
+                exc_text = self.formatException(record.exc_info)
+                msg = f"{msg}\n{exc_text}" if msg else exc_text
+            sanitized = _sanitize_log_message(msg)
+            time_ist = datetime.fromtimestamp(record.created, tz=IST).strftime("%H:%M:%S")
+            with self._lock:
+                self._seq += 1
+                self._entries.append(
+                    {
+                        "seq": self._seq,
+                        "time_ist": time_ist,
+                        "level": record.levelname,
+                        "logger": record.name,
+                        "message": sanitized,
+                    }
+                )
+        except Exception:
+            self.handleError(record)
+
+    def snapshot(
+        self,
+        limit: int = 200,
+        since_seq: int = 0,
+        min_level: str = "ALL",
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Return buffered entries filtered by minimum severity and monotonic sequence."""
+        capped = max(1, min(limit, 400))
+        level_upper = (min_level or "ALL").upper()
+        min_rank = 0
+        if level_upper == "WARNING":
+            min_rank = logging.WARNING
+        elif level_upper == "ERROR":
+            min_rank = logging.ERROR
+
+        with self._lock:
+            latest_seq = self._seq
+            items = list(self._entries)
+
+        if since_seq > 0:
+            items = [e for e in items if e["seq"] > since_seq]
+        if min_rank > 0:
+            items = [e for e in items if getattr(logging, e["level"], logging.INFO) >= min_rank]
+        if len(items) > capped:
+            items = items[-capped:]
+        return items, latest_seq
+
+
+_DASHBOARD_LOG_BUFFER = DashboardLogBuffer(maxlen=400)
+
+
+def install_dashboard_log_handler() -> DashboardLogBuffer:
+    """Attach the shared DashboardLogBuffer once to the root logger."""
+    root = logging.getLogger()
+    if _DASHBOARD_LOG_BUFFER not in root.handlers:
+        root.addHandler(_DASHBOARD_LOG_BUFFER)
+    if root.level == logging.NOTSET or root.level > logging.INFO:
+        root.setLevel(logging.INFO)
+    return _DASHBOARD_LOG_BUFFER
 
 
 def _shoonya_auth_snapshot() -> dict[str, Any]:
@@ -492,6 +581,34 @@ def make_handler(
                 )
                 return
 
+            if path == "/api/logs":
+                if not self._check_pin():
+                    return
+                qs = parse_qs(urlparse(self.path).query)
+                try:
+                    limit = int(qs.get("limit", ["200"])[0])
+                except ValueError:
+                    limit = 200
+                try:
+                    since = int(qs.get("since", ["0"])[0])
+                except ValueError:
+                    since = 0
+                level = qs.get("level", ["ALL"])[0]
+                entries, latest_seq = _DASHBOARD_LOG_BUFFER.snapshot(
+                    limit=limit,
+                    since_seq=since,
+                    min_level=level,
+                )
+                self._send_json(
+                    {
+                        "logs": entries,
+                        "latest_seq": latest_seq,
+                        "bot": bot_ctrl.get_status(),
+                        "shoonya_auth": _shoonya_auth_snapshot(),
+                    }
+                )
+                return
+
             if path == "/api/dashboard":
                 if not self._check_pin():
                     return
@@ -602,6 +719,7 @@ def create_server(
     html_path: Path = DEFAULT_HTML_PATH,
     controller: BotController | None = None,
 ) -> ThreadingHTTPServer:
+    install_dashboard_log_handler()
     cfg = settings or Settings.from_env()
     ctrl = controller or BotController(settings=cfg)
     handler = make_handler(settings=cfg, html_path=html_path, controller=ctrl)
@@ -613,6 +731,7 @@ def _main() -> None:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    install_dashboard_log_handler()
 
     env_port = os.getenv("PORT")
     default_port = int(env_port) if env_port else 8000

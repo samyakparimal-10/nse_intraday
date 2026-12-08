@@ -193,6 +193,32 @@ def test_dashboard_pin_auth_health_bot_controls_and_shoonya_oauth(tmp_path: Path
     assert ip_payload["ok"] is True
     assert ip_payload["ip"] == "74.220.60.45"
 
+    # Bot Logs endpoint requires PIN and streams sanitized ring-buffer records
+    st, _, _ = _invoke("GET", "/api/logs")
+    assert st == 401
+
+    import logging
+    import dashboard
+
+    dashboard.install_dashboard_log_handler()
+    test_logger = logging.getLogger("test.bot.runner")
+    test_logger.info("5m check RELIANCE code=SECRET999")
+    test_logger.warning("Shoonya websocket reconnecting")
+
+    st, _, body = _invoke("GET", "/api/logs?level=WARNING", headers={"X-Dashboard-Pin": "4321"})
+    assert st == 200
+    logs_payload = json.loads(body)
+    assert logs_payload["latest_seq"] >= 2
+    warn_msgs = [row["message"] for row in logs_payload["logs"]]
+    assert any("Shoonya websocket reconnecting" in m for m in warn_msgs)
+    assert all("RELIANCE" not in m for m in warn_msgs)
+
+    st, _, body = _invoke("GET", "/api/logs?level=ALL", headers={"X-Dashboard-Pin": "4321"})
+    assert st == 200
+    all_msgs = [row["message"] for row in json.loads(body)["logs"]]
+    assert any("5m check RELIANCE code=***" in m for m in all_msgs)
+    assert all("SECRET999" not in m for m in all_msgs)
+
     ctrl.stop()
 
 
@@ -205,3 +231,33 @@ def test_fetch_server_public_ip_validates_ipv4(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(dashboard.requests, "get", lambda url, timeout=2.5: next(calls))
 
     assert dashboard._fetch_server_public_ip() == "74.220.60.99"
+
+
+def test_dashboard_log_buffer_redaction_and_since_seq() -> None:
+    import logging
+    import dashboard
+
+    buf = dashboard.DashboardLogBuffer(maxlen=5)
+    rec1 = logging.LogRecord(
+        "main",
+        logging.INFO,
+        __file__,
+        10,
+        "Connected postgres://user:superpass@db.example.com/nse bot12345:ABCDEFGHIJKLMN",
+        (),
+        None,
+    )
+    rec2 = logging.LogRecord("main", logging.ERROR, __file__, 11, "Fatal Bearer tok123", (), None)
+    buf.emit(rec1)
+    buf.emit(rec2)
+
+    entries, latest = buf.snapshot(limit=10, since_seq=0, min_level="ALL")
+    assert latest == 2
+    assert len(entries) == 2
+    assert "superpass" not in entries[0]["message"]
+    assert "ABCDEFGHIJKLMN" not in entries[0]["message"]
+    assert "tok123" not in entries[1]["message"]
+
+    newer, _ = buf.snapshot(limit=10, since_seq=entries[0]["seq"], min_level="ALL")
+    assert len(newer) == 1
+    assert newer[0]["level"] == "ERROR"
