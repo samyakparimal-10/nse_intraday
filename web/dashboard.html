@@ -590,12 +590,71 @@
       padding: 16px 20px;
       margin-bottom: 18px;
       display: none;
+      flex-direction: column;
       gap: 12px;
-      flex-wrap: wrap;
-      align-items: center;
     }
 
     .shoonya-drawer.open { display: flex; }
+
+    .shoonya-drawer-row {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      align-items: center;
+      width: 100%;
+    }
+
+    .shoonya-ip-row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 14px;
+      border-radius: 14px;
+      background: #faf8f5;
+      border: 1px solid var(--border-subtle);
+      font-size: 0.85rem;
+    }
+
+    .shoonya-ip-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      color: var(--ink-secondary);
+    }
+
+    .shoonya-ip-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-weight: 700;
+      color: var(--ink-primary);
+      background: #fff;
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      padding: 3px 9px;
+      font-size: 0.88rem;
+    }
+
+    .shoonya-error-box {
+      display: none;
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: #fef2f2;
+      border: 1px solid #fecaca;
+      color: #991b1b;
+      font-size: 0.85rem;
+      line-height: 1.45;
+      word-break: break-word;
+    }
+
+    .shoonya-error-box.visible { display: block; }
+
+    .pill-btn:focus-visible,
+    .search-input:focus-visible {
+      outline: 2px solid var(--ink-primary);
+      outline-offset: 2px;
+    }
 
     .pin-overlay {
       position: fixed;
@@ -689,18 +748,34 @@
     </section>
 
     <!-- Daily Shoonya OAuth Drawer (Phone & Render friendly) -->
-    <section class="shoonya-drawer" id="shoonyaDrawer">
-      <a class="pill-btn pill-btn-dark" id="shoonyaOauthLink" href="#" target="_blank" rel="noopener noreferrer">
-        1. Open Shoonya OAuth
-      </a>
-      <input
-        type="text"
-        id="shoonyaCodeInput"
-        class="search-input"
-        style="flex: 1; min-width: 240px;"
-        placeholder="2. Paste redirect URL or auth code here..."
-      />
-      <button class="pill-btn pill-btn-dark" id="shoonyaConnectBtn" type="button">Connect Today</button>
+    <section class="shoonya-drawer" id="shoonyaDrawer" aria-label="Shoonya OAuth Login">
+      <div class="shoonya-drawer-row">
+        <a class="pill-btn pill-btn-dark" id="shoonyaOauthLink" href="#" target="_blank" rel="noopener noreferrer">
+          1. Open Shoonya OAuth
+        </a>
+        <input
+          type="text"
+          id="shoonyaCodeInput"
+          class="search-input"
+          style="flex: 1; min-width: 240px;"
+          placeholder="2. Paste redirect URL or auth code here..."
+        />
+        <button class="pill-btn pill-btn-dark" id="shoonyaConnectBtn" type="button">Connect Today</button>
+      </div>
+
+      <div class="shoonya-ip-row">
+        <div class="shoonya-ip-meta">
+          <span>Server Outbound IPv4:</span>
+          <code class="shoonya-ip-code" id="serverIpText">Checking...</code>
+          <span>Paste this exact single IP in Shoonya Portal Primary IP (no <code>/24</code>).</span>
+        </div>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <button class="pill-btn" id="copyIpBtn" type="button" disabled>Copy IP</button>
+          <button class="pill-btn" id="refreshIpBtn" type="button">↻ Refresh IP</button>
+        </div>
+      </div>
+
+      <div class="shoonya-error-box" id="shoonyaErrorBox" role="alert"></div>
     </section>
 
     <!-- Optional PIN Lock Overlay when DASHBOARD_PIN is set -->
@@ -1549,8 +1624,61 @@
       if (res.ok) showToast("Saved daily_pnl.csv & trades_history.csv in data/reports/");
     });
 
+    let currentServerIp = "";
+
+    function setShoonyaError(message) {
+      const box = document.getElementById("shoonyaErrorBox");
+      if (message) {
+        box.textContent = String(message);
+        box.classList.add("visible");
+      } else {
+        box.textContent = "";
+        box.classList.remove("visible");
+      }
+    }
+
+    async function loadServerIp(force = false) {
+      if (currentServerIp && !force) return;
+      const ipEl = document.getElementById("serverIpText");
+      const copyBtn = document.getElementById("copyIpBtn");
+      ipEl.textContent = "Checking...";
+      copyBtn.disabled = true;
+      try {
+        const res = await fetch("/api/server-ip", { headers: authHeaders() });
+        if (!res.ok) {
+          ipEl.textContent = "Unavailable";
+          return;
+        }
+        const data = await res.json();
+        currentServerIp = data.ip || "";
+        ipEl.textContent = currentServerIp || "Unavailable";
+        copyBtn.disabled = !currentServerIp;
+      } catch (_err) {
+        ipEl.textContent = "Unavailable";
+      }
+    }
+
     document.getElementById("shoonyaDrawerBtn").addEventListener("click", () => {
-      document.getElementById("shoonyaDrawer").classList.toggle("open");
+      const drawer = document.getElementById("shoonyaDrawer");
+      const isOpen = drawer.classList.toggle("open");
+      if (isOpen) {
+        loadServerIp(false);
+      }
+    });
+
+    document.getElementById("refreshIpBtn").addEventListener("click", async () => {
+      await loadServerIp(true);
+      showToast(currentServerIp ? `Server IP: ${currentServerIp}` : "Could not resolve server IP");
+    });
+
+    document.getElementById("copyIpBtn").addEventListener("click", async () => {
+      if (!currentServerIp) return;
+      try {
+        await navigator.clipboard.writeText(currentServerIp);
+        showToast(`Copied IP: ${currentServerIp}`);
+      } catch (_err) {
+        showToast(`Copy manually: ${currentServerIp}`);
+      }
     });
 
     document.getElementById("shoonyaConnectBtn").addEventListener("click", async () => {
@@ -1559,19 +1687,35 @@
         showToast("Paste your Shoonya redirect URL or auth code first");
         return;
       }
-      const res = await fetch("/api/auth/shoonya", {
-        method: "POST",
-        headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ code }),
-      });
-      const body = await res.json();
-      if (res.ok && body.ok) {
-        document.getElementById("shoonyaCodeInput").value = "";
-        document.getElementById("shoonyaDrawer").classList.remove("open");
-        showToast(body.message || "Shoonya connected for today!");
-        await loadDashboard();
-      } else {
-        showToast(body.error || "Shoonya login failed");
+      setShoonyaError("");
+      const connectBtn = document.getElementById("shoonyaConnectBtn");
+      connectBtn.disabled = true;
+      connectBtn.textContent = "Connecting...";
+      try {
+        const res = await fetch("/api/auth/shoonya", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ code }),
+        });
+        const body = await res.json();
+        if (res.ok && body.ok) {
+          document.getElementById("shoonyaCodeInput").value = "";
+          document.getElementById("shoonyaDrawer").classList.remove("open");
+          setShoonyaError("");
+          showToast(body.message || "Shoonya connected for today!");
+          await loadDashboard();
+        } else {
+          const errText = body.error || "Shoonya login failed";
+          setShoonyaError(errText);
+          showToast(errText);
+          loadServerIp(true);
+        }
+      } catch (_err) {
+        setShoonyaError("Network error while contacting /api/auth/shoonya");
+        showToast("Network error during Shoonya login");
+      } finally {
+        connectBtn.disabled = false;
+        connectBtn.textContent = "Connect Today";
       }
     });
 
@@ -1588,6 +1732,7 @@
       showToast(body.message || body.error || "Updated bot state");
       if (!res.ok && String(body.message || "").includes("Shoonya")) {
         document.getElementById("shoonyaDrawer").classList.add("open");
+        loadServerIp(false);
       }
       await loadDashboard();
     });

@@ -181,4 +181,27 @@ def test_dashboard_pin_auth_health_bot_controls_and_shoonya_oauth(tmp_path: Path
     st, _, body = _invoke("POST", "/api/bot/stop", headers={"X-Dashboard-Pin": "4321"})
     assert st == 200
     assert json.loads(body)["ok"] is True
+
+    # Outbound IP endpoint requires PIN and returns clean single IPv4 for Shoonya portal
+    st, _, _ = _invoke("GET", "/api/server-ip")
+    assert st == 401
+
+    monkeypatch.setattr("dashboard._fetch_server_public_ip", lambda timeout=2.5: "74.220.60.45")
+    st, _, body = _invoke("GET", "/api/server-ip", headers={"X-Dashboard-Pin": "4321"})
+    assert st == 200
+    ip_payload = json.loads(body)
+    assert ip_payload["ok"] is True
+    assert ip_payload["ip"] == "74.220.60.45"
+
     ctrl.stop()
+
+
+def test_fetch_server_public_ip_validates_ipv4(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dashboard
+
+    bad_resp = SimpleNamespace(ok=True, text="<html>not an ip</html>")
+    good_resp = SimpleNamespace(ok=True, text="74.220.60.99\n")
+    calls = iter([bad_resp, good_resp])
+    monkeypatch.setattr(dashboard.requests, "get", lambda url, timeout=2.5: next(calls))
+
+    assert dashboard._fetch_server_public_ip() == "74.220.60.99"

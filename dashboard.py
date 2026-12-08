@@ -82,6 +82,21 @@ def _shoonya_auth_snapshot() -> dict[str, Any]:
     return snapshot
 
 
+def _fetch_server_public_ip(timeout: float = 2.5) -> str:
+    """Resolve this server's current outbound IPv4 address for Shoonya IP allowlisting."""
+    for url in ("https://api.ipify.org", "https://ipv4.icanhazip.com"):
+        try:
+            resp = requests.get(url, timeout=timeout)
+            if resp.ok:
+                candidate = resp.text.strip()
+                parts = candidate.split(".")
+                if len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+                    return candidate
+        except Exception as exc:
+            logger.debug("Outbound IP lookup failed via %s: %s", url, exc)
+    return ""
+
+
 class BotController:
     """Thread-safe lifecycle controller for TradingBotOrchestrator + keep-alive ping."""
 
@@ -460,6 +475,19 @@ def make_handler(
                     {
                         "bot": bot_ctrl.get_status(),
                         "shoonya_auth": _shoonya_auth_snapshot(),
+                    }
+                )
+                return
+
+            if path == "/api/server-ip":
+                if not self._check_pin():
+                    return
+                ip = _fetch_server_public_ip()
+                self._send_json(
+                    {
+                        "ip": ip,
+                        "ok": bool(ip),
+                        "time_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
                     }
                 )
                 return
