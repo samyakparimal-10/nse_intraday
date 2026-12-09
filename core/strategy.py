@@ -246,6 +246,11 @@ class IntradayStrategy:
                 continue
 
             setup_tag = f"KB_{kb_strat.strategy_id.upper()[:28]}"
+            prob_suffix = ""
+            if "probability" in hit:
+                rvol_val = hit.get("rvol")
+                rvol_str = f" | RVOL: {float(rvol_val):.2f}x" if rvol_val is not None else ""
+                prob_suffix = f" [Win Prob: {float(hit['probability']):.1f}%{rvol_str}]"
             signal = StrategySignal(
                 symbol=sym,
                 direction=hit["direction"],
@@ -261,7 +266,7 @@ class IntradayStrategy:
                 ema_20=round(float(hit["entry_price"]) if np.isnan(latest_ema) else latest_ema, 2),
                 premarket_sentiment=bias.sentiment,
                 premarket_score=bias.score,
-                catalyst=bias.catalyst,
+                catalyst=f"{bias.catalyst}{prob_suffix}",
                 setup_type=setup_tag,
                 suggested_stop_loss=float(hit["stop_loss"]),
                 suggested_target_price=float(hit["target_price"]),
@@ -269,7 +274,7 @@ class IntradayStrategy:
             return StrategyEvaluation(
                 symbol=sym,
                 triggered=True,
-                reason=f"Triggered {hit['direction']} via verified KB strategy '{kb_strat.name}'.",
+                reason=f"Triggered {hit['direction']} via verified KB strategy '{kb_strat.name}'{prob_suffix}.",
                 signal=signal,
                 has_bullish_bias=bias.sentiment == "BULLISH",
                 in_market_window=True,

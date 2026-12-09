@@ -51,7 +51,7 @@ from core.backtester import (
 from core.risk_manager import round_to_tick
 from core.shoonya_auth import ShoonyaAuthManager, ShoonyaConfig, resolve_nse_equity_tokens
 from core.shoonya_feed import parse_shoonya_tpseries
-from core.strategy import compute_atr, normalize_candles_df
+from core.strategy import compute_atr, compute_session_vwap, normalize_candles_df
 
 logger = logging.getLogger(__name__)
 
@@ -237,6 +237,18 @@ def _detect_rule_kind(title: str, section: str) -> tuple[str, dict[str, Any] | N
         return "byr_momentum_breakout", None
     if "first 1h candle" in lower_blob or "wick-zone rejection" in lower_blob or ("upper_box" in lower_blob and "lower_box" in lower_blob):
         return "first_1h_wick_rejection", None
+    if "bullish flag" in lower_blob:
+        return "bullish_flag", None
+    if ("ema(5)" in lower_blob or "5 ema" in lower_blob) and ("ema(20)" in lower_blob or "20 ema" in lower_blob):
+        return "ema_crossover", None
+    if "rvol" in lower_blob and ("probability" in lower_blob or "screener" in lower_blob or "volume-shock" in lower_blob):
+        return "rvol_probability", None
+    if "nr7" in lower_blob:
+        return "nr7_prb", None
+    if "previous range breakout" in lower_blob or "prb" in lower_blob or ("pdh" in lower_blob and "pdl" in lower_blob):
+        return "prb_breakout", None
+    if "opening range breakout" in lower_blob or ("orh" in lower_blob and "orl" in lower_blob):
+        return "orb_breakout", None
 
     return "unsupported", None
 
@@ -278,7 +290,15 @@ def _parse_section_to_strategy(title: str, section: str) -> KBStrategy:
     direction = "BUY"
     if dsl_dict and str(dsl_dict.get("direction", "")).upper() in ("BUY", "SELL", "BOTH"):
         direction = str(dsl_dict["direction"]).upper()
-    elif rule_kind in ("frvp_fakeout", "first_1h_wick_rejection"):
+    elif rule_kind in (
+        "frvp_fakeout",
+        "first_1h_wick_rejection",
+        "ema_crossover",
+        "prb_breakout",
+        "orb_breakout",
+        "nr7_prb",
+        "rvol_probability",
+    ):
         has_long = "entry rules (long)" in section.lower()
         has_short = "entry rules (short)" in section.lower() and "short):** none" not in section.lower()
         if has_long and has_short:
@@ -290,13 +310,15 @@ def _parse_section_to_strategy(title: str, section: str) -> KBStrategy:
 
     if rule_kind == "first_1h_wick_rejection":
         start_t = time(10, 15)
-    elif rule_kind in ("frvp_fakeout", "bos_ote_retracement"):
+    elif rule_kind in ("frvp_fakeout", "bos_ote_retracement", "ema_crossover"):
         start_t = time(9, 15)
     else:
         start_t = time(9, 30)
     end_t = time(14, 30) if rule_kind == "double_inverted_hammer" else time(15, 0)
     time_line = _extract_field_value(section, "Time / Regime Filters")
-    m_tw = _TIME_WINDOW_RE.search(time_line)
+    time_lower = time_line.lower()
+    tw_source = time_line.split("active window", 1)[1] if "active window" in time_lower else time_line
+    m_tw = None if ("active window" not in time_lower and ("avoid" in time_lower or "no entries prior" in time_lower)) else _TIME_WINDOW_RE.search(tw_source)
     if m_tw:
         start_t = _parse_clock_time(m_tw.group(1), start_t)
         end_t = min(_parse_clock_time(m_tw.group(2), end_t), SIGNAL_CUTOFF_TIME)
@@ -332,6 +354,37 @@ def _parse_section_to_strategy(title: str, section: str) -> KBStrategy:
             "gap_max": gap_max,
             "require_close_break": require_close,
             "rr_target": rr_target,
+        }
+    elif rule_kind == "orb_breakout":
+        sl_line = _extract_field_value(section, "Stop-Loss").lower().replace("`", "")
+        tgt_line = _extract_field_value(section, "Target / Exit").lower().replace("`", "")
+        m_sl = re.search(r"(\d+(?:\.\d+)?)%", sl_line)
+        m_tg = re.search(r"(\d+(?:\.\d+)?)%", tgt_line)
+        m_gap = re.search(r"gap\s*(?:>=|>|aligned)?\s*[±+\-]?\s*(\d+(?:\.\d+)?)%", sec_clean)
+        m_vol = re.search(r"volume\s*>=?\s*(\d+(?:\.\d+)?)\s*(?:\*|x)\s*sma", sec_clean)
+        params = {
+            "require_vwap": "vwap" in sec_clean,
+            "vol_mult": float(m_vol.group(1)) if m_vol else 0.0,
+            "min_gap_pct": float(m_gap.group(1)) / 100.0 if m_gap else 0.0,
+            "sl_pct": float(m_sl.group(1)) / 100.0 if m_sl else 0.005,
+            "target_pct": float(m_tg.group(1)) / 100.0 if m_tg else 0.008,
+            "one_per_day": any(k in sec_clean for k in ("max 1", "1 setup/day", "1 trade per")),
+        }
+    elif rule_kind == "rvol_probability":
+        sl_line = _extract_field_value(section, "Stop-Loss").lower().replace("`", "")
+        tgt_line = _extract_field_value(section, "Target / Exit").lower().replace("`", "")
+        m_sl = re.search(r"(\d+(?:\.\d+)?)%", sl_line)
+        m_tg = re.search(r"(\d+(?:\.\d+)?)%", tgt_line)
+        m_rtod = re.search(r"rvol[_\s]*(?:tod)?\s*>=?\s*(\d+(?:\.\d+)?)", sec_clean)
+        m_prob = re.search(r"probability\s*>=?\s*(\d+(?:\.\d+)?)%", sec_clean)
+        m_v20 = re.search(r"vol[_\s]*5m\s*>=?\s*(\d+(?:\.\d+)?)\s*(?:\*|x)", sec_clean)
+        params = {
+            "min_rvol_tod": float(m_rtod.group(1)) if m_rtod else 1.5,
+            "min_rvol_20": float(m_v20.group(1)) if m_v20 else 1.2,
+            "min_probability": float(m_prob.group(1)) if m_prob else 55.0,
+            "sl_pct": float(m_sl.group(1)) / 100.0 if m_sl else 0.008,
+            "target_pct": float(m_tg.group(1)) / 100.0 if m_tg else 0.016,
+            "one_per_day": True,
         }
 
     return KBStrategy(
@@ -1103,6 +1156,521 @@ def evaluate_first_1h_wick_rejection_at(
     return None
 
 
+def _build_trade_hit(
+    direction: str,
+    entry_px: float,
+    stop_loss: float,
+    target_px: float,
+    atr_val: float,
+) -> dict[str, Any]:
+    risk = round(abs(entry_px - stop_loss), 2)
+    return {
+        "direction": direction,
+        "entry_price": entry_px,
+        "stop_loss": stop_loss,
+        "target_price": target_px,
+        "atr": atr_val if np.isfinite(atr_val) and atr_val > 0 else risk,
+    }
+
+
+def evaluate_bullish_flag_at(
+    work: pd.DataFrame,
+    idx_pos: int,
+    atr_series: pd.Series | None = None,
+    start_time: time = time(9, 30),
+    end_time: time = time(15, 0),
+    tick_size: float = 0.05,
+    pole_bars: int = 6,
+    cons_bars: int = 5,
+) -> dict[str, Any] | None:
+    """Check Strategy 06 Bullish Flag Pattern Breakout at bar `idx_pos`."""
+    lookback = pole_bars + cons_bars
+    if idx_pos < lookback or idx_pos >= len(work):
+        return None
+
+    bar_ts = work.index[idx_pos].to_pydatetime()
+    if not (start_time <= bar_ts.time() < end_time):
+        return None
+    if work.index[idx_pos - lookback].date() != bar_ts.date():
+        return None
+
+    pole = work.iloc[idx_pos - lookback : idx_pos - cons_bars]
+    cons = work.iloc[idx_pos - cons_bars : idx_pos]
+    curr = work.iloc[idx_pos]
+    prev = work.iloc[idx_pos - 1]
+
+    pole_open = float(pole.iloc[0]["open"])
+    pole_close = float(pole.iloc[-1]["close"])
+    pole_low = float(pole["low"].min())
+    pole_high = float(pole["high"].max())
+    pole_height = pole_high - pole_low
+    pole_gain = pole_close - pole_open
+    if pole_open <= 0 or pole_height <= 0 or pole_gain < 0.01 * pole_open:
+        return None
+
+    atr_vals = atr_series if atr_series is not None else compute_atr(work, period=14)
+    latest_atr = float(atr_vals.iloc[idx_pos])
+    if np.isfinite(latest_atr) and latest_atr > 0 and pole_gain < 1.5 * latest_atr:
+        return None
+
+    cons_high = float(cons["high"].max())
+    cons_low = float(cons["low"].min())
+    cons_range = cons_high - cons_low
+    if cons_low < pole_low + 0.45 * pole_height:
+        return None
+    if cons_range > 0.65 * pole_height or cons_range <= 0:
+        return None
+    if float(cons["high"].iloc[-2:].max()) > float(cons["high"].iloc[:3].max()) * 1.001:
+        return None
+
+    curr_close = float(curr["close"])
+    curr_open = float(curr["open"])
+    prev_close = float(prev["close"])
+    if not (curr_close > cons_high and curr_close > curr_open and prev_close <= cons_high):
+        return None
+
+    entry_px = round_to_tick(curr_close, tick_size)
+    sl_buf = max(0.50, 0.1 * latest_atr) if np.isfinite(latest_atr) else 0.50
+    stop_loss = round_to_tick(cons_low - sl_buf, tick_size)
+    risk = entry_px - stop_loss
+    if entry_px <= 0 or risk < 0.002 * entry_px or risk > 0.012 * entry_px:
+        return None
+
+    target_px = round_to_tick(max(entry_px * 1.01, entry_px + risk), tick_size)
+    return _build_trade_hit("BUY", entry_px, stop_loss, target_px, latest_atr)
+
+
+def evaluate_ema_crossover_at(
+    work: pd.DataFrame,
+    idx_pos: int,
+    ema5: pd.Series,
+    ema20: pd.Series,
+    atr_series: pd.Series | None = None,
+    start_time: time = time(9, 15),
+    end_time: time = time(15, 0),
+    tick_size: float = 0.05,
+    allowed_direction: str = "BOTH",
+    target_pct: float = 0.010,
+) -> dict[str, Any] | None:
+    """Check Strategy 07 5 EMA / 20 EMA Intraday Crossover at bar `idx_pos`."""
+    if idx_pos < 20 or idx_pos >= len(work):
+        return None
+
+    bar_ts = work.index[idx_pos].to_pydatetime()
+    if not (start_time <= bar_ts.time() < end_time):
+        return None
+    if work.index[idx_pos - 1].date() != bar_ts.date():
+        return None
+
+    e5_prev, e20_prev = float(ema5.iloc[idx_pos - 1]), float(ema20.iloc[idx_pos - 1])
+    e5_curr, e20_curr = float(ema5.iloc[idx_pos]), float(ema20.iloc[idx_pos])
+    if any(np.isnan(v) for v in (e5_prev, e20_prev, e5_curr, e20_curr)):
+        return None
+
+    curr = work.iloc[idx_pos]
+    prev = work.iloc[idx_pos - 1]
+    entry_px = round_to_tick(float(curr["close"]), tick_size)
+    if entry_px <= 0:
+        return None
+
+    atr_vals = atr_series if atr_series is not None else compute_atr(work, period=14)
+    latest_atr = float(atr_vals.iloc[idx_pos])
+
+    if allowed_direction in ("BUY", "BOTH") and e5_prev <= e20_prev and e5_curr > e20_curr:
+        stop_loss = round_to_tick(float(prev["low"]), tick_size)
+        risk = entry_px - stop_loss
+        if 0.0015 * entry_px <= risk <= 0.012 * entry_px:
+            target_px = round_to_tick(entry_px * (1.0 + target_pct), tick_size)
+            return _build_trade_hit("BUY", entry_px, stop_loss, target_px, latest_atr)
+
+    if allowed_direction in ("SELL", "BOTH") and e5_prev >= e20_prev and e5_curr < e20_curr:
+        stop_loss = round_to_tick(float(prev["high"]), tick_size)
+        risk = stop_loss - entry_px
+        if 0.0015 * entry_px <= risk <= 0.012 * entry_px:
+            target_px = round_to_tick(entry_px * (1.0 - target_pct), tick_size)
+            if target_px > 0:
+                return _build_trade_hit("SELL", entry_px, stop_loss, target_px, latest_atr)
+
+    return None
+
+
+def compute_previous_day_hl(work: pd.DataFrame) -> dict[Any, tuple[float, float]]:
+    """Map each trading date in `work` to prior session's (PDH, PDL)."""
+    daily_ranges = {d: (float(g["high"].max()), float(g["low"].min())) for d, g in work.groupby(work.index.date)}
+    dates_ordered = sorted(daily_ranges.keys())
+    return {dates_ordered[i]: daily_ranges[dates_ordered[i - 1]] for i in range(1, len(dates_ordered))}
+
+
+def compute_nr7_dates(work: pd.DataFrame, window: int = 7) -> set[Any]:
+    """Return trading dates whose prior session had the narrowest High-Low range in 7 sessions."""
+    daily_span = {d: float(g["high"].max() - g["low"].min()) for d, g in work.groupby(work.index.date)}
+    dates_ordered = sorted(daily_span.keys())
+    qualified: set[Any] = set()
+    for idx in range(window, len(dates_ordered)):
+        prev_spans = [daily_span[dates_ordered[k]] for k in range(idx - window, idx)]
+        if prev_spans[-1] == min(prev_spans):
+            qualified.add(dates_ordered[idx])
+    return qualified
+
+
+def evaluate_prb_breakout_at(
+    work: pd.DataFrame,
+    idx_pos: int,
+    pdhl_by_date: dict[Any, tuple[float, float]],
+    atr_series: pd.Series | None = None,
+    nr7_dates: set[Any] | None = None,
+    start_time: time = time(9, 30),
+    end_time: time = time(15, 0),
+    tick_size: float = 0.05,
+    allowed_direction: str = "BOTH",
+    rr_ratio: float = 1.75,
+) -> dict[str, Any] | None:
+    """Check Strategy 08 (PRB) or Strategy 10 (NR7 + PRB) at bar `idx_pos`."""
+    if idx_pos < 1 or idx_pos >= len(work):
+        return None
+
+    bar_ts = work.index[idx_pos].to_pydatetime()
+    if not (start_time <= bar_ts.time() < end_time):
+        return None
+    bar_date = bar_ts.date()
+    if work.index[idx_pos - 1].date() != bar_date:
+        return None
+    if nr7_dates is not None and bar_date not in nr7_dates:
+        return None
+
+    levels = pdhl_by_date.get(bar_date)
+    if levels is None:
+        return None
+    pdh, pdl = levels
+
+    curr = work.iloc[idx_pos]
+    prev = work.iloc[idx_pos - 1]
+    curr_close = float(curr["close"])
+    prev_close = float(prev["close"])
+    entry_px = round_to_tick(curr_close, tick_size)
+    if entry_px <= 0:
+        return None
+
+    atr_vals = atr_series if atr_series is not None else compute_atr(work, period=14)
+    latest_atr = float(atr_vals.iloc[idx_pos])
+
+    if allowed_direction in ("BUY", "BOTH") and curr_close > pdh and prev_close <= pdh:
+        stop_loss = round_to_tick(float(prev["low"]), tick_size)
+        risk = entry_px - stop_loss
+        if 0.001 * entry_px <= risk <= 0.012 * entry_px:
+            target_px = round_to_tick(entry_px + rr_ratio * risk, tick_size)
+            return _build_trade_hit("BUY", entry_px, stop_loss, target_px, latest_atr)
+
+    if allowed_direction in ("SELL", "BOTH") and curr_close < pdl and prev_close >= pdl:
+        stop_loss = round_to_tick(float(prev["high"]), tick_size)
+        risk = stop_loss - entry_px
+        if 0.001 * entry_px <= risk <= 0.012 * entry_px:
+            target_px = round_to_tick(entry_px - rr_ratio * risk, tick_size)
+            if target_px > 0:
+                return _build_trade_hit("SELL", entry_px, stop_loss, target_px, latest_atr)
+
+    return None
+
+
+def compute_opening_ranges(work: pd.DataFrame, orb_end: time = time(9, 30)) -> dict[Any, tuple[float, float]]:
+    """Map each trading date in `work` to its (ORH, ORL) opening range."""
+    ranges: dict[Any, tuple[float, float]] = {}
+    for d, day_df in work.groupby(work.index.date):
+        orb_df = day_df[(day_df.index.time >= time(9, 15)) & (day_df.index.time < orb_end)]
+        if not orb_df.empty:
+            ranges[d] = (float(orb_df["high"].max()), float(orb_df["low"].min()))
+    return ranges
+
+
+def compute_session_open_gaps(work: pd.DataFrame) -> dict[Any, float]:
+    """Map each trading date in `work` to (today_open - prev_close) / prev_close."""
+    gaps: dict[Any, float] = {}
+    prev_close: float | None = None
+    for d, day_df in work.groupby(work.index.date, sort=True):
+        day_open = float(day_df.iloc[0]["open"])
+        if prev_close is not None and prev_close > 0:
+            gaps[d] = (day_open - prev_close) / prev_close
+        prev_close = float(day_df.iloc[-1]["close"])
+    return gaps
+
+
+def compute_multi_session_vwap(work: pd.DataFrame) -> pd.Series:
+    """Compute intraday VWAP reset cleanly per trading date across multi-day 5m data."""
+    if work.empty:
+        return pd.Series(dtype=float)
+    parts = [compute_session_vwap(grp) for _, grp in work.groupby(work.index.date, sort=False)]
+    return pd.concat(parts).sort_index()
+
+
+def evaluate_orb_breakout_at(
+    work: pd.DataFrame,
+    idx_pos: int,
+    orb_by_date: dict[Any, tuple[float, float]],
+    atr_series: pd.Series | None = None,
+    vwap_series: pd.Series | None = None,
+    vol_sma_series: pd.Series | None = None,
+    gap_by_date: dict[Any, float] | None = None,
+    start_time: time = time(9, 30),
+    end_time: time = time(15, 0),
+    tick_size: float = 0.05,
+    allowed_direction: str = "BOTH",
+    sl_pct: float = 0.005,
+    target_pct: float = 0.008,
+    require_vwap: bool = False,
+    vol_mult: float = 0.0,
+    min_gap_pct: float = 0.0,
+    **_unused: Any,
+) -> dict[str, Any] | None:
+    """Check Strategy 09 Opening Range Breakout with optional VWAP/Volume/Gap confluence."""
+    if idx_pos < 1 or idx_pos >= len(work):
+        return None
+
+    bar_ts = work.index[idx_pos].to_pydatetime()
+    if not (start_time <= bar_ts.time() < end_time):
+        return None
+    bar_date = bar_ts.date()
+    if work.index[idx_pos - 1].date() != bar_date:
+        return None
+
+    orb = orb_by_date.get(bar_date)
+    if orb is None:
+        return None
+    orh, orl = orb
+
+    curr = work.iloc[idx_pos]
+    curr_close = float(curr["close"])
+    prev_close = float(work.iloc[idx_pos - 1]["close"])
+    entry_px = round_to_tick(curr_close, tick_size)
+    if entry_px <= 0:
+        return None
+
+    if vol_mult > 0:
+        v_sma = (
+            vol_sma_series
+            if vol_sma_series is not None
+            else work["volume"].shift(1).rolling(20, min_periods=20).mean()
+        )
+        avg_vol = float(v_sma.iloc[idx_pos]) if pd.notna(v_sma.iloc[idx_pos]) else 0.0
+        if avg_vol <= 0 or float(curr["volume"]) < vol_mult * avg_vol:
+            return None
+
+    vwap_val = curr_close
+    if require_vwap:
+        v_series = vwap_series if vwap_series is not None else compute_multi_session_vwap(work)
+        raw_vw = v_series.iloc[idx_pos]
+        if pd.isna(raw_vw):
+            return None
+        vwap_val = float(raw_vw)
+
+    gap_val = 0.0
+    has_gap = True
+    if min_gap_pct > 0:
+        g_map = gap_by_date if gap_by_date is not None else compute_session_open_gaps(work)
+        if bar_date not in g_map:
+            has_gap = False
+        else:
+            gap_val = g_map[bar_date]
+    if not has_gap:
+        return None
+
+    atr_vals = atr_series if atr_series is not None else compute_atr(work, period=14)
+    latest_atr = float(atr_vals.iloc[idx_pos])
+
+    if (
+        allowed_direction in ("BUY", "BOTH")
+        and curr_close > orh
+        and prev_close <= orh
+        and (not require_vwap or curr_close > vwap_val)
+        and gap_val >= min_gap_pct
+    ):
+        stop_loss = round_to_tick(entry_px * (1.0 - sl_pct), tick_size)
+        target_px = round_to_tick(entry_px * (1.0 + target_pct), tick_size)
+        return _build_trade_hit("BUY", entry_px, stop_loss, target_px, latest_atr)
+
+    if (
+        allowed_direction in ("SELL", "BOTH")
+        and curr_close < orl
+        and prev_close >= orl
+        and (not require_vwap or curr_close < vwap_val)
+        and (-gap_val) >= min_gap_pct
+    ):
+        stop_loss = round_to_tick(entry_px * (1.0 + sl_pct), tick_size)
+        target_px = round_to_tick(entry_px * (1.0 - target_pct), tick_size)
+        if target_px > 0:
+            return _build_trade_hit("SELL", entry_px, stop_loss, target_px, latest_atr)
+
+    return None
+
+
+def compute_rvol_tod_series(work: pd.DataFrame, lookback_days: int = 10) -> pd.Series:
+    """Compute strictly causal intraday Relative Volume vs same time-of-day history."""
+    if work.empty:
+        return pd.Series(dtype=float)
+    dates = work.index.date
+    min_hist = 3 if len(set(dates)) >= 4 else 1
+    cum_vol = pd.concat([grp["volume"].cumsum() for _, grp in work.groupby(dates, sort=False)]).sort_index()
+    tod_avg = cum_vol.groupby(work.index.time).transform(
+        lambda s: s.shift(1).rolling(lookback_days, min_periods=min_hist).mean()
+    )
+    return (cum_vol / tod_avg.replace(0.0, np.nan)).fillna(0.0)
+
+
+def score_rvol_price_action_probability(
+    direction: str,
+    rvol_tod: float,
+    rvol_20: float,
+    gap: float,
+    body_ratio: float,
+    close_pos: float,
+    vwap_dist_pct: float,
+    st_dir: int,
+    ema_aligned: bool,
+) -> float:
+    """Compute calibrated 20..90% win probability from volume shock & price action."""
+    prob = 48.0
+    if rvol_tod >= 2.0:
+        prob += 6.0
+    elif rvol_tod >= 1.7:
+        prob += 4.0
+    if rvol_20 >= 2.0:
+        prob += 4.0
+    elif rvol_20 >= 1.5:
+        prob += 2.0
+
+    dir_gap = gap if direction == "BUY" else -gap
+    if dir_gap >= 0.003:
+        prob += 14.0
+    elif dir_gap >= 0.0015:
+        prob += 9.0
+    elif dir_gap < -0.002:
+        prob -= 10.0
+
+    if body_ratio >= 0.55:
+        prob += 4.0
+    if (direction == "BUY" and close_pos >= 0.70) or (direction == "SELL" and close_pos <= 0.30):
+        prob += 4.0
+    if (direction == "BUY" and st_dir == 1) or (direction == "SELL" and st_dir == -1):
+        prob += 3.0
+    if ema_aligned:
+        prob += 3.0
+    if abs(vwap_dist_pct) > 0.015:
+        prob -= 6.0
+
+    return round(max(20.0, min(90.0, prob)), 1)
+
+
+def evaluate_rvol_probability_at(
+    work: pd.DataFrame,
+    idx_pos: int,
+    orb_by_date: dict[Any, tuple[float, float]],
+    rvol_tod_series: pd.Series | None = None,
+    vwap_series: pd.Series | None = None,
+    vol_sma_series: pd.Series | None = None,
+    ema20_series: pd.Series | None = None,
+    st_dir_series: pd.Series | None = None,
+    atr_series: pd.Series | None = None,
+    gap_by_date: dict[Any, float] | None = None,
+    start_time: time = time(9, 30),
+    end_time: time = time(11, 30),
+    tick_size: float = 0.05,
+    allowed_direction: str = "BOTH",
+    min_rvol_tod: float = 1.5,
+    min_rvol_20: float = 1.2,
+    min_probability: float = 55.0,
+    sl_pct: float = 0.008,
+    target_pct: float = 0.016,
+    **_unused: Any,
+) -> dict[str, Any] | None:
+    """Screen by Relative Volume (RVOL), confirm ORB+VWAP Price Action, and score probability."""
+    if idx_pos < 20 or idx_pos >= len(work):
+        return None
+    bar_ts = work.index[idx_pos].to_pydatetime()
+    if not (start_time <= bar_ts.time() < end_time):
+        return None
+    bar_date = bar_ts.date()
+    if work.index[idx_pos - 1].date() != bar_date:
+        return None
+
+    orb = orb_by_date.get(bar_date)
+    if orb is None:
+        return None
+    orh, orl = orb
+
+    r_tod_s = rvol_tod_series if rvol_tod_series is not None else compute_rvol_tod_series(work)
+    r_tod = float(r_tod_s.iloc[idx_pos])
+    if r_tod < min_rvol_tod:
+        return None
+
+    v_sma_s = vol_sma_series if vol_sma_series is not None else work["volume"].shift(1).rolling(20, min_periods=10).mean()
+    avg_v20 = float(v_sma_s.iloc[idx_pos]) if pd.notna(v_sma_s.iloc[idx_pos]) else 0.0
+    if avg_v20 <= 0:
+        return None
+    curr = work.iloc[idx_pos]
+    r_20 = float(curr["volume"]) / avg_v20
+    if r_20 < min_rvol_20:
+        return None
+
+    vwap_s = vwap_series if vwap_series is not None else compute_multi_session_vwap(work)
+    raw_vw = vwap_s.iloc[idx_pos]
+    if pd.isna(raw_vw) or float(raw_vw) <= 0:
+        return None
+    vw = float(raw_vw)
+
+    curr_close = float(curr["close"])
+    curr_open = float(curr["open"])
+    prev_close = float(work.iloc[idx_pos - 1]["close"])
+
+    direction: str | None = None
+    if allowed_direction in ("BUY", "BOTH") and curr_close > orh and prev_close <= orh and curr_close > vw and curr_close > curr_open:
+        direction = "BUY"
+    elif allowed_direction in ("SELL", "BOTH") and curr_close < orl and prev_close >= orl and curr_close < vw and curr_close < curr_open:
+        direction = "SELL"
+    if direction is None:
+        return None
+
+    hi_lo = float(curr["high"]) - float(curr["low"])
+    body_ratio = abs(curr_close - curr_open) / hi_lo if hi_lo > 0 else 0.0
+    close_pos = (curr_close - float(curr["low"])) / hi_lo if hi_lo > 0 else 0.5
+    ema_s = ema20_series if ema20_series is not None else work["close"].ewm(span=20, adjust=False).mean()
+    st_s = st_dir_series if st_dir_series is not None else _compute_supertrend_dir(work, period=10, multiplier=3.0)
+    g_map = gap_by_date if gap_by_date is not None else compute_session_open_gaps(work)
+    ema_val = float(ema_s.iloc[idx_pos]) if pd.notna(ema_s.iloc[idx_pos]) else curr_close
+
+    prob = score_rvol_price_action_probability(
+        direction=direction,
+        rvol_tod=r_tod,
+        rvol_20=r_20,
+        gap=g_map.get(bar_date, 0.0),
+        body_ratio=body_ratio,
+        close_pos=close_pos,
+        vwap_dist_pct=abs(curr_close - vw) / vw,
+        st_dir=int(st_s.iloc[idx_pos]),
+        ema_aligned=(curr_close > ema_val) if direction == "BUY" else (curr_close < ema_val),
+    )
+    if prob < min_probability:
+        return None
+
+    entry_px = round_to_tick(curr_close, tick_size)
+    if entry_px <= 0:
+        return None
+    atr_vals = atr_series if atr_series is not None else compute_atr(work, period=14)
+    latest_atr = float(atr_vals.iloc[idx_pos])
+
+    if direction == "BUY":
+        stop_loss = round_to_tick(entry_px * (1.0 - sl_pct), tick_size)
+        target_px = round_to_tick(entry_px * (1.0 + target_pct), tick_size)
+    else:
+        stop_loss = round_to_tick(entry_px * (1.0 + sl_pct), tick_size)
+        target_px = round_to_tick(entry_px * (1.0 - target_pct), tick_size)
+        if target_px <= 0:
+            return None
+
+    hit = _build_trade_hit(direction, entry_px, stop_loss, target_px, latest_atr)
+    hit["probability"] = prob
+    hit["rvol"] = round(r_tod, 2)
+    return hit
+
+
 def evaluate_kb_strategy_latest_bar(
     kb_strategy: KBStrategy,
     candles_5m: pd.DataFrame,
@@ -1175,6 +1743,75 @@ def evaluate_kb_strategy_latest_bar(
             end_time=kb_strategy.end_time_ist,
             tick_size=tick_size,
             allowed_direction=allowed_dir,
+        )
+
+    if kb_strategy.rule_kind == "bullish_flag":
+        if preferred_direction == "SELL":
+            return None
+        return evaluate_bullish_flag_at(
+            work,
+            idx_pos=len(work) - 1,
+            start_time=kb_strategy.start_time_ist,
+            end_time=kb_strategy.end_time_ist,
+            tick_size=tick_size,
+        )
+
+    if kb_strategy.rule_kind == "ema_crossover":
+        ema5 = work["close"].ewm(span=5, adjust=False).mean()
+        ema20 = work["close"].ewm(span=20, adjust=False).mean()
+        allowed_dir = preferred_direction or kb_strategy.direction
+        return evaluate_ema_crossover_at(
+            work,
+            idx_pos=len(work) - 1,
+            ema5=ema5,
+            ema20=ema20,
+            start_time=kb_strategy.start_time_ist,
+            end_time=kb_strategy.end_time_ist,
+            tick_size=tick_size,
+            allowed_direction=allowed_dir,
+        )
+
+    if kb_strategy.rule_kind in ("prb_breakout", "nr7_prb"):
+        pdhl = compute_previous_day_hl(work)
+        nr7 = compute_nr7_dates(work) if kb_strategy.rule_kind == "nr7_prb" else None
+        allowed_dir = preferred_direction or kb_strategy.direction
+        return evaluate_prb_breakout_at(
+            work,
+            idx_pos=len(work) - 1,
+            pdhl_by_date=pdhl,
+            nr7_dates=nr7,
+            start_time=kb_strategy.start_time_ist,
+            end_time=kb_strategy.end_time_ist,
+            tick_size=tick_size,
+            allowed_direction=allowed_dir,
+        )
+
+    if kb_strategy.rule_kind == "orb_breakout":
+        orb_levels = compute_opening_ranges(work)
+        allowed_dir = preferred_direction or kb_strategy.direction
+        return evaluate_orb_breakout_at(
+            work,
+            idx_pos=len(work) - 1,
+            orb_by_date=orb_levels,
+            start_time=kb_strategy.start_time_ist,
+            end_time=kb_strategy.end_time_ist,
+            tick_size=tick_size,
+            allowed_direction=allowed_dir,
+            **kb_strategy.params,
+        )
+
+    if kb_strategy.rule_kind == "rvol_probability":
+        orb_levels = compute_opening_ranges(work)
+        allowed_dir = preferred_direction or kb_strategy.direction
+        return evaluate_rvol_probability_at(
+            work,
+            idx_pos=len(work) - 1,
+            orb_by_date=orb_levels,
+            start_time=kb_strategy.start_time_ist,
+            end_time=kb_strategy.end_time_ist,
+            tick_size=tick_size,
+            allowed_direction=allowed_dir,
+            **kb_strategy.params,
         )
 
     if kb_strategy.rule_kind == "json_dsl" and kb_strategy.dsl_dict:
@@ -1491,6 +2128,152 @@ def _backtest_first_1h_wick_symbol(
     return trades
 
 
+def _run_bar_evaluator_backtest(
+    symbol: str,
+    work: pd.DataFrame,
+    start_idx: int,
+    eval_fn: Any,
+    slippage_tax_pct: float,
+    one_per_day: bool = False,
+) -> list[SimulatedTrade]:
+    trades: list[SimulatedTrade] = []
+    n = len(work)
+    i = start_idx
+    last_trade_date: Any = None
+    while i < n:
+        if one_per_day and work.index[i].date() == last_trade_date:
+            i += 1
+            continue
+        hit = eval_fn(i)
+        if hit is None:
+            i += 1
+            continue
+        res = _simulate_forward_exit(symbol, work, i, hit, slippage_tax_pct)
+        if res is None:
+            break
+        trade, exit_idx = res
+        trades.append(trade)
+        last_trade_date = work.index[i].date()
+        i = exit_idx + 1
+    return trades
+
+
+def _backtest_rule_kind_symbol(
+    symbol: str,
+    df_5m: pd.DataFrame,
+    kb_strategy: KBStrategy,
+    slippage_tax_pct: float = DEFAULT_SLIPPAGE_TAX_PCT,
+) -> list[SimulatedTrade]:
+    work = normalize_candles_df(df_5m)
+    if len(work) < 25:
+        return []
+    atr_series = compute_atr(work, period=14)
+    kind = kb_strategy.rule_kind
+
+    if kind == "bullish_flag":
+        return _run_bar_evaluator_backtest(
+            symbol,
+            work,
+            11,
+            lambda idx: evaluate_bullish_flag_at(
+                work, idx_pos=idx, atr_series=atr_series,
+                start_time=kb_strategy.start_time_ist, end_time=kb_strategy.end_time_ist,
+            ),
+            slippage_tax_pct,
+        )
+    if kind == "ema_crossover":
+        ema5 = work["close"].ewm(span=5, adjust=False).mean()
+        ema20 = work["close"].ewm(span=20, adjust=False).mean()
+        return _run_bar_evaluator_backtest(
+            symbol,
+            work,
+            20,
+            lambda idx: evaluate_ema_crossover_at(
+                work, idx_pos=idx, ema5=ema5, ema20=ema20, atr_series=atr_series,
+                start_time=kb_strategy.start_time_ist, end_time=kb_strategy.end_time_ist,
+                allowed_direction=kb_strategy.direction,
+            ),
+            slippage_tax_pct,
+        )
+    if kind in ("prb_breakout", "nr7_prb"):
+        pdhl = compute_previous_day_hl(work)
+        nr7 = compute_nr7_dates(work) if kind == "nr7_prb" else None
+        if not pdhl or (kind == "nr7_prb" and not nr7):
+            return []
+        return _run_bar_evaluator_backtest(
+            symbol,
+            work,
+            1,
+            lambda idx: evaluate_prb_breakout_at(
+                work, idx_pos=idx, pdhl_by_date=pdhl, atr_series=atr_series, nr7_dates=nr7,
+                start_time=kb_strategy.start_time_ist, end_time=kb_strategy.end_time_ist,
+                allowed_direction=kb_strategy.direction,
+            ),
+            slippage_tax_pct,
+        )
+    if kind == "orb_breakout":
+        orb_levels = compute_opening_ranges(work)
+        if not orb_levels:
+            return []
+        vwap_s = compute_multi_session_vwap(work) if kb_strategy.params.get("require_vwap") else None
+        vol_sma = work["volume"].shift(1).rolling(20, min_periods=20).mean() if kb_strategy.params.get("vol_mult", 0.0) > 0 else None
+        gap_map = compute_session_open_gaps(work) if kb_strategy.params.get("min_gap_pct", 0.0) > 0 else None
+        return _run_bar_evaluator_backtest(
+            symbol,
+            work,
+            1,
+            lambda idx: evaluate_orb_breakout_at(
+                work,
+                idx_pos=idx,
+                orb_by_date=orb_levels,
+                atr_series=atr_series,
+                vwap_series=vwap_s,
+                vol_sma_series=vol_sma,
+                gap_by_date=gap_map,
+                start_time=kb_strategy.start_time_ist,
+                end_time=kb_strategy.end_time_ist,
+                allowed_direction=kb_strategy.direction,
+                **kb_strategy.params,
+            ),
+            slippage_tax_pct,
+            one_per_day=bool(kb_strategy.params.get("one_per_day", False)),
+        )
+    if kind == "rvol_probability":
+        orb_levels = compute_opening_ranges(work)
+        if not orb_levels:
+            return []
+        rvol_tod_s = compute_rvol_tod_series(work)
+        vwap_s = compute_multi_session_vwap(work)
+        vol_sma = work["volume"].shift(1).rolling(20, min_periods=10).mean()
+        ema20_s = work["close"].ewm(span=20, adjust=False).mean()
+        st_dir_s = _compute_supertrend_dir(work, period=10, multiplier=3.0)
+        gap_map = compute_session_open_gaps(work)
+        return _run_bar_evaluator_backtest(
+            symbol,
+            work,
+            21,
+            lambda idx: evaluate_rvol_probability_at(
+                work,
+                idx_pos=idx,
+                orb_by_date=orb_levels,
+                rvol_tod_series=rvol_tod_s,
+                vwap_series=vwap_s,
+                vol_sma_series=vol_sma,
+                ema20_series=ema20_s,
+                st_dir_series=st_dir_s,
+                atr_series=atr_series,
+                gap_by_date=gap_map,
+                start_time=kb_strategy.start_time_ist,
+                end_time=kb_strategy.end_time_ist,
+                allowed_direction=kb_strategy.direction,
+                **kb_strategy.params,
+            ),
+            slippage_tax_pct,
+            one_per_day=bool(kb_strategy.params.get("one_per_day", True)),
+        )
+    return []
+
+
 def _compute_max_drawdown_pct(trades: list[SimulatedTrade]) -> float:
     if not trades:
         return 0.0
@@ -1552,6 +2335,12 @@ def backtest_kb_strategy(
         elif kb_strategy.rule_kind == "first_1h_wick_rejection":
             all_trades.extend(
                 _backtest_first_1h_wick_symbol(
+                    sym, df_5m, kb_strategy, slippage_tax_pct=slippage_tax_pct
+                )
+            )
+        elif kb_strategy.rule_kind in ("bullish_flag", "ema_crossover", "prb_breakout", "orb_breakout", "nr7_prb", "rvol_probability"):
+            all_trades.extend(
+                _backtest_rule_kind_symbol(
                     sym, df_5m, kb_strategy, slippage_tax_pct=slippage_tax_pct
                 )
             )
@@ -1648,6 +2437,7 @@ def _fetch_universe_history_nonblocking(
     use_cache: bool = True,
     api: Any = None,
     request_delay_sec: float = 0.15,
+    offline: bool = False,
 ) -> dict[str, pd.DataFrame]:
     """Load 5m candles offline from data/historical/ first, fetching missing symbols gently."""
     cache_path = Path(cache_dir)
@@ -1674,7 +2464,7 @@ def _fetch_universe_history_nonblocking(
     if not missing_symbols:
         return result
 
-    client = api if api is not None else _get_silent_shoonya_client()
+    client = None if offline else (api if api is not None else _get_silent_shoonya_client())
     if client is None:
         if result:
             logger.info(
@@ -1743,6 +2533,7 @@ def run_silent_tests(
     historical_data: dict[str, pd.DataFrame] | None = None,
     slippage_tax_pct: float = DEFAULT_SLIPPAGE_TAX_PCT,
     max_symbols: int = 50,
+    offline: bool = False,
 ) -> list[SilentTestResult]:
     """Backtest every Status: TESTING strategy in knowledge_base.md across 30–50 NSE stocks."""
     kb_file = Path(kb_path)
@@ -1775,6 +2566,7 @@ def run_silent_tests(
                 cache_dir=cache_dir,
                 use_cache=use_cache,
                 api=api,
+                offline=offline,
             )
         except Exception as exc:
             logger.info("Silent tester paused (no Shoonya 5m history yet): %s", exc)
@@ -1908,6 +2700,7 @@ def _main() -> None:
     parser.add_argument("--lookback-days", type=int, default=60, help="Lookback calendar days for 5m history")
     parser.add_argument("--max-symbols", type=int, default=50, help="Number of Nifty 50 symbols to test (30-50)")
     parser.add_argument("--no-cache", action="store_true", help="Ignore cached 5m CSVs and fetch fresh from Shoonya")
+    parser.add_argument("--offline", action="store_true", help="Only use cached data/historical CSVs (no broker network calls)")
     args = parser.parse_args()
 
     results = run_silent_tests(
@@ -1918,6 +2711,7 @@ def _main() -> None:
         lookback_days=args.lookback_days,
         use_cache=not args.no_cache,
         max_symbols=args.max_symbols,
+        offline=args.offline,
     )
     if not results:
         print("No Status: TESTING strategies evaluated.")

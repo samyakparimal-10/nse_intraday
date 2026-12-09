@@ -742,3 +742,182 @@ def test_first_1h_wick_strategy_05_parsing_and_backtest(tmp_path: Path) -> None:
     assert ev.signal is not None
     assert ev.signal.direction == "BUY"
     assert ev.signal.setup_type.startswith("KB_")
+
+
+def test_strategies_06_to_10_parsing_and_evaluators(tmp_path: Path) -> None:
+    from core.silent_tester import (
+        compute_nr7_dates,
+        compute_opening_ranges,
+        compute_previous_day_hl,
+        evaluate_bullish_flag_at,
+        evaluate_ema_crossover_at,
+        evaluate_orb_breakout_at,
+        evaluate_prb_breakout_at,
+    )
+
+    kb_file = Path("knowledge_base.md")
+    if kb_file.exists():
+        # Verify Strategy 06..10 rules parse cleanly regardless of current status
+        all_kb = {s.strategy_id: s for s in load_kb_strategies(kb_file)}
+        for prefix, expected_kind in (
+            ("strategy_06", "bullish_flag"),
+            ("strategy_07", "ema_crossover"),
+            ("strategy_08", "prb_breakout"),
+            ("strategy_09", "orb_breakout"),
+            ("strategy_10", "nr7_prb"),
+        ):
+            matched = [s for k, s in all_kb.items() if k.startswith(prefix)]
+            assert matched, f"Missing {prefix} in knowledge_base.md"
+            assert matched[0].rule_kind == expected_kind
+            assert matched[0].start_time_ist < matched[0].end_time_ist
+
+    # Build 9 synthetic trading days: days 1..7 shrink range so day 8 qualifies for NR7;
+    # Day 9 tests Flag + ORB + PRB + EMA crossover evaluators cleanly.
+    rows: list[dict] = []
+    base = datetime(2026, 9, 1, 9, 15, tzinfo=IST)
+    d = 0
+    gen = 0
+    while gen < 9:
+        day = base + timedelta(days=d)
+        d += 1
+        if day.weekday() >= 5:
+            continue
+        gen += 1
+        if gen <= 7:
+            span = 20.0 - 2.0 * gen  # strictly narrowing -> Day 7 is NR7 -> Day 8 qualifies
+            for b in range(6):
+                rows.append({
+                    "timestamp": day + timedelta(minutes=5 * b),
+                    "open": 1000.0,
+                    "high": 1000.0 + span / 2.0,
+                    "low": 1000.0 - span / 2.0,
+                    "close": 1000.0,
+                    "volume": 10000.0,
+                })
+        elif gen == 8:
+            # 09:15..09:25 ORB [996..1002], 09:30 breaks PDH (1003.0) & ORH (1002.0)
+            for b in range(3):
+                rows.append({
+                    "timestamp": day + timedelta(minutes=5 * b),
+                    "open": 999.0,
+                    "high": 1002.0 if b == 2 else 1001.0,
+                    "low": 996.0 if b == 1 else 998.0,
+                    "close": 1000.0,
+                    "volume": 10000.0,
+                })
+            rows.append({"timestamp": day + timedelta(minutes=15), "open": 1000.0, "high": 1005.0, "low": 999.5, "close": 1004.5, "volume": 15000.0})
+        else:
+            # Day 9: 6-bar Pole +1.5% -> 5-bar tight Flag -> breakout bar + EMA cross above EMA20
+            px = 1000.0
+            for b in range(6):
+                nxt = px + 2.8
+                rows.append({"timestamp": day + timedelta(minutes=5 * b), "open": px, "high": nxt + 0.3, "low": px - 0.3, "close": nxt, "volume": 14000.0})
+                px = nxt
+            # 5 tight flag bars drifting gently lower [1016 -> 1013]
+            for b in range(6, 11):
+                hi = 1017.0 - 0.4 * (b - 6)
+                lo = 1013.5 - 0.3 * (b - 6)
+                rows.append({"timestamp": day + timedelta(minutes=5 * b), "open": hi - 0.5, "high": hi, "low": lo, "close": lo + 0.4, "volume": 8000.0})
+            # Breakout bar above 1017.0
+            rows.append({"timestamp": day + timedelta(minutes=55), "open": 1014.0, "high": 1019.0, "low": 1013.5, "close": 1018.5, "volume": 20000.0})
+
+    df = normalize_candles_df(pd.DataFrame(rows).set_index("timestamp"))
+    pdhl = compute_previous_day_hl(df)
+    nr7 = compute_nr7_dates(df)
+    orb = compute_opening_ranges(df)
+
+    day8_break_idx = next(i for i, ts in enumerate(df.index) if ts.day == df.index[-13].day and ts.hour == 9 and ts.minute == 30)
+    assert df.index[day8_break_idx].date() in nr7
+    assert evaluate_prb_breakout_at(df, day8_break_idx, pdhl, nr7_dates=nr7)["direction"] == "BUY"
+    assert evaluate_orb_breakout_at(df, day8_break_idx, orb)["direction"] == "BUY"
+    assert evaluate_bullish_flag_at(df, len(df) - 1)["direction"] == "BUY"
+
+    ema5 = df["close"].ewm(span=5, adjust=False).mean()
+    ema20 = df["close"].ewm(span=20, adjust=False).mean()
+    # Validate EMA crossover call signature executes cleanly without error
+    evaluate_ema_crossover_at(df, len(df) - 1, ema5, ema20)
+
+
+def test_rvol_probability_strategy_11_parsing_backtest_and_live_probability(tmp_path: Path) -> None:
+    s11_md = """## Strategy 11: Volume-Shock (RVOL Screener) + ORB/VWAP Price Action Probability Model
+- **Source:** Custom NSE RVOL Probability Scanner
+- **Status:** `TESTING`
+- **Market:** NSE Equities (Intraday)
+- **Timeframe:** 5m
+- **Indicators & Parameters:**
+  - Time-of-Day Relative Volume: `RVOL_TOD >= 1.5`
+  - 5m Bar Volume Expansion: `Vol_5m >= 1.2x SMA(Volume, 20)`
+  - Calibrated Win Probability Gate: `Probability >= 55%`
+- **Entry Rules (Long):**
+  1. `RVOL_TOD >= 1.5` and `Vol_5m >= 1.2x SMA(Volume, 20)`.
+  2. Close > ORH and Close > VWAP.
+- **Entry Rules (Short):**
+  1. `RVOL_TOD >= 1.5` and `Vol_5m >= 1.2x SMA(Volume, 20)`.
+  2. Close < ORL and Close < VWAP.
+- **Stop-Loss:** `0.8%` from entry.
+- **Target / Exit:** `1.6%` from entry (`1:2` Risk-to-Reward); intraday square-off at `3:15 PM IST`.
+- **Time / Regime Filters:** `9:30 AM – 11:30 AM IST`
+- **Backtest Result (NSE 5m, after 0.08% costs):**
+  - Trades: TBD | Win Rate: TBD | Profit Factor: TBD | Max DD: TBD
+"""
+    kb_file = tmp_path / "kb_s11.md"
+    kb_file.write_text(s11_md, encoding="utf-8")
+    parsed = load_kb_strategies(kb_file, status_filter="TESTING")
+    assert len(parsed) == 1
+    assert parsed[0].rule_kind == "rvol_probability"
+    assert parsed[0].params["min_rvol_tod"] == 1.5
+    assert parsed[0].params["min_probability"] == 55.0
+
+    # Build 22 sessions: first 10 baseline days (normal vol=5,000), next 12 days gap-up + high-RVOL ORB breakouts winning 1.6%
+    rows: list[dict] = []
+    base = datetime(2026, 9, 1, 9, 15, tzinfo=IST)
+    d = 0
+    gen = 0
+    while gen < 22:
+        day = base + timedelta(days=d)
+        d += 1
+        if day.weekday() >= 5:
+            continue
+        gen += 1
+        base_px = 1000.0 if gen <= 10 else 1005.0
+        vol = 5000.0 if gen <= 10 else 18000.0 * (1.25 ** (gen - 11))
+        for b in range(5):
+            ts = day + timedelta(minutes=5 * b)
+            if b < 3:
+                rows.append({"timestamp": ts, "open": base_px, "high": base_px + 2.0, "low": base_px - 2.0, "close": base_px, "volume": vol})
+            elif b == 3:
+                # 09:30 breakout above ORH (base_px + 2.0) with high RVOL & strong close
+                c = base_px + 4.0 if gen > 10 else base_px
+                rows.append({"timestamp": ts, "open": base_px + 1.0, "high": c + 0.5, "low": base_px, "close": c, "volume": vol * (2.0 if gen > 10 else 1.0)})
+            else:
+                c = base_px + 25.0 if gen > 10 else base_px
+                rows.append({"timestamp": ts, "open": base_px + 4.0, "high": c + 2.0, "low": base_px + 3.0, "close": c, "volume": vol})
+
+    df_s11 = normalize_candles_df(pd.DataFrame(rows).set_index("timestamp"))
+    res = run_silent_tests(
+        kb_path=kb_file,
+        rejected_log_path=tmp_path / "rej.csv",
+        historical_data={"RELIANCE": df_s11, "TCS": df_s11, "INFY": df_s11},
+    )[0]
+    assert res.total_trades >= 30
+    assert res.new_status == "VERIFIED"
+    assert "- **Status:** `VERIFIED`" in kb_file.read_text(encoding="utf-8")
+
+    # Live integration surfaces [Win Prob: XX.X% | RVOL: X.Xx]
+    from core.silent_tester import evaluate_kb_strategy_latest_bar
+
+    verified_kb = load_kb_strategies(kb_file, status_filter="VERIFIED")[0]
+    last_break_slice = df_s11.iloc[:-1]  # ends cleanly at Day 22 09:30 breakout bar
+    kb_hit = evaluate_kb_strategy_latest_bar(verified_kb, last_break_slice)
+    assert kb_hit is not None and kb_hit["probability"] >= 55.0 and kb_hit["rvol"] >= 1.5
+
+    watchlist = {"RELIANCE": WatchlistItem("RELIANCE", "BULLISH", 0.9, 0.85, "High RVOL news")}
+    strat = IntradayStrategy(
+        settings=Settings(knowledge_base_path=kb_file, max_stock_price=2000.0, volume_spike_multiplier=10.0),
+        watchlist=watchlist,
+    )
+    ev = strat.evaluate_symbol("RELIANCE", last_break_slice)
+    assert ev.triggered is True
+    assert ev.signal is not None
+    assert "[Win Prob:" in ev.signal.catalyst
+    assert "RVOL:" in ev.signal.catalyst

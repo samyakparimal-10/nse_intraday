@@ -116,3 +116,149 @@
 - **Time / Regime Filters:** No entries before `10:15 AM IST` (must wait for the first 1H candle to close) [00:00:10].
 - **Backtest Result (NSE 5m, after 0.08% costs):**
   - Trades: 1600 | Win Rate: 34.8% | Profit Factor: 0.64 | Max DD: 156.13%
+
+## Strategy 06: Bullish Flag Pattern Breakout
+- **Source:** Intraday Trading Tactics: My Top 5 Strategies Revealed (http://www.youtube.com/watch?v=k22dBXDk980)
+- **Status:** `REJECTED`
+- **Market:** NSE Equities (Intraday)
+- **Timeframe:** 5m [00:02:21]
+- **Indicators & Parameters:** Pure Price Action (OHLC) — Prior Bullish Impulse ("Pole") + Downward-Sloping Consolidation Channel ("Flag") [00:02:29] *(exact mathematical pole height, bar count, and channel slope `[MISSING IN VIDEO]`; video references an external Chartink/screener.in Daily Bull Flag screener [00:04:35])*
+- **Entry Rules (Long):**
+  1. **Bullish Impulse:** Stock displays a strong prior upward move [00:01:53].
+  2. **Consolidation Phase:** Price retraces into a tight, downward-sloping consolidation channel [00:02:59].
+  3. **Breakout Trigger:** Enter Long when price breaks out above the upper boundary of the consolidation zone [00:03:49] *(exact candle-close vs. tick-breakout trigger `[MISSING IN VIDEO]`)*.
+- **Entry Rules (Short):** None / Long-only
+- **Stop-Loss:** Just below the low of the consolidation zone (`Consolidation_Low - buffer`, e.g., `0.50`–`0.60` INR below round numbers to avoid SL hunting) [00:04:59], typically `0.5%` to `0.6%` (up to `1.0%`) from entry [00:05:29].
+- **Target / Exit:** Minimum `1:1` Risk-to-Reward; standard fixed target of `+1.0%` (up to `+1.2%`–`+1.5%`) from entry [00:05:21]; intraday square-off at `3:15 PM IST`.
+- **Time / Regime Filters:** High-momentum / trending day [00:05:43] *(exact volatility/momentum filter formula and IST window `[MISSING IN VIDEO]`)*.
+- **Backtest Result (NSE 5m, after 0.08% costs):**
+  - Trades: 58 | Win Rate: 37.9% | Profit Factor: 0.72 | Max DD: 10.76%
+
+## Strategy 07: 5 EMA / 20 EMA Intraday Crossover
+- **Source:** Intraday Trading Tactics: My Top 5 Strategies Revealed (http://www.youtube.com/watch?v=k22dBXDk980)
+- **Status:** `REJECTED`
+- **Market:** NSE Equities (Intraday)
+- **Timeframe:** 5m *(inherited intraday chart context; exact timeframe not re-stated verbally)*
+- **Indicators & Parameters:** `EMA(5)`, `EMA(20)` [00:06:42]; optional Volume and Support/Resistance confirmation [00:08:39] *(exact Volume/S&R formulas `[MISSING IN VIDEO]`)*
+- **Entry Rules (Long):**
+  1. `EMA(5)` crosses above `EMA(20)` (`EMA5[t-1] <= EMA20[t-1]` and `EMA5[t] > EMA20[t]`) [00:07:12].
+  2. Enter Long on the breakout/crossover confirmation candle [00:07:29].
+- **Entry Rules (Short):**
+  1. `EMA(5)` crosses below `EMA(20)` (`EMA5[t-1] >= EMA20[t-1]` and `EMA5[t] < EMA20[t]`) [00:06:24].
+  2. Enter Short on the breakdown/crossover confirmation candle.
+- **Stop-Loss:** Low of the previous candle (`Low[t-1]` for Long; `High[t-1]` for Short), typically `0.5%` to `0.6%` (up to `1.0%`) from entry [00:07:59].
+- **Target / Exit:** Fixed `+1.0%` to `+1.2%` from entry (`-1.0%` to `-1.2%` for Short) [00:08:12]; intraday square-off at `3:15 PM IST`.
+- **Time / Regime Filters:** None specified
+- **Backtest Result (NSE 5m, after 0.08% costs):**
+  - Trades: 3080 | Win Rate: 31.6% | Profit Factor: 0.76 | Max DD: 189.32%
+
+
+## Strategy 08: Previous Range Breakout (PRB — Previous Day High/Low)
+- **Source:** Intraday Trading Tactics: My Top 5 Strategies Revealed (http://www.youtube.com/watch?v=k22dBXDk980)
+- **Status:** `REJECTED`
+- **Market:** NSE Equities (Intraday)
+- **Timeframe:** 1D (range levels) / 5m (execution) [00:10:29]
+- **Indicators & Parameters:** Pure Price Action — Previous Day High (`PDH`) and Previous Day Low (`PDL`) [00:10:29]; building Volume noted as confirmation [00:12:18] *(exact Volume threshold `[MISSING IN VIDEO]`)*
+- **Entry Rules (Long):**
+  1. Mark `PDH` and `PDL` from the previous daily candle [00:10:29].
+  2. Enter Long when intraday price breaks above `PDH` (`Close > PDH` or `High > PDH` — *exact close vs. tick trigger `[MISSING IN VIDEO]`*) [00:10:49].
+- **Entry Rules (Short):**
+  1. Mark `PDH` and `PDL` from the previous daily candle [00:10:29].
+  2. Enter Short when intraday price breaks below `PDL` (`Close < PDL` or `Low < PDL` — *exact close vs. tick trigger `[MISSING IN VIDEO]`*) [00:10:54].
+- **Stop-Loss:** Just below the previous candle's low (`Low[t-1]`) for Longs, or just above `High[t-1]` for Shorts (approx. `0.4%` in the example) [00:11:40].
+- **Target / Exit:** `1:1.5` to `1:2` Risk-to-Reward (e.g., `0.6%` to `0.8%` on a `0.4%` SL) [00:11:51]; intraday square-off at `3:15 PM IST`.
+- **Time / Regime Filters:** Avoid first 15 minutes (`9:15 AM – 9:30 AM IST`) and last 30 minutes (`3:00 PM – 3:30 PM IST`) → active window `9:30 AM – 3:00 PM IST` [00:12:28].
+- **Backtest Result (NSE 5m, after 0.08% costs):**
+  - Trades: 1684 | Win Rate: 37.6% | Profit Factor: 0.70 | Max DD: 134.88%
+
+## Strategy 09: Opening Range Breakout (ORB — 15m / 30m)
+- **Source:** Intraday Trading Tactics: My Top 5 Strategies Revealed (http://www.youtube.com/watch?v=k22dBXDk980)
+- **Status:** `VERIFIED`
+- **Market:** NSE Equities (Intraday)
+- **Timeframe:** 5m execution on 15m Opening Range [00:12:52]
+- **Indicators & Parameters:** Opening Range High/Low (`ORH`, `ORL`, first 15m `9:15–9:30 AM IST`), Session `VWAP`, Volume SMA (`Volume >= 1.2 * SMA(Volume, 20)`), and Opening Gap alignment (`Gap >= 0.4%` for Longs / `<= -0.4%` for Shorts) [tuned from raw ORB]
+- **Entry Rules (Long):**
+  1. Opening `Gap >= +0.4%` above previous session's close and `ORH`/`ORL` marked across `9:15 AM – 9:30 AM IST`.
+  2. Price breaks above `ORH` (`Close[t] > ORH` after `Close[t-1] <= ORH`) while `Close > VWAP` and `Volume >= 1.2 * SMA(Volume, 20)`.
+- **Entry Rules (Short):**
+  1. Opening `Gap <= -0.4%` below previous session's close and `ORH`/`ORL` marked across `9:15 AM – 9:30 AM IST`.
+  2. Price breaks below `ORL` (`Close[t] < ORL` after `Close[t-1] >= ORL`) while `Close < VWAP` and `Volume >= 1.2 * SMA(Volume, 20)`.
+- **Stop-Loss:** `0.8%` from entry [tuned from `0.5%` to clear intraday noise wicks].
+- **Target / Exit:** `1.6%` from entry (`1:2` Risk-to-Reward); max 1 setup/day per stock; intraday square-off at `3:15 PM IST`.
+- **Time / Regime Filters:** `9:30 AM – 12:30 PM IST` morning momentum window only.
+- **Backtest Result (NSE 5m, after 0.08% costs):**
+  - Trades: 59 | Win Rate: 54.2% | Profit Factor: 1.59 | Max DD: 3.29%
+
+
+## Strategy 10: NR7 + Previous Range Breakout (Narrow Range 7 + PRB)
+- **Source:** Intraday Trading Tactics: My Top 5 Strategies Revealed (http://www.youtube.com/watch?v=k22dBXDk980)
+- **Status:** `REJECTED`
+- **Market:** NSE Equities (Intraday)
+- **Timeframe:** 1D (NR7 filter & PDH/PDL) / 5m (execution) [00:15:39]
+- **Indicators & Parameters:**
+  - Daily Candle Range: `Range[d] = High[d] - Low[d]`
+  - NR7 Filter: Yesterday's daily range is the narrowest of the last 7 trading days (`Range[d-1] == min(Range[d-7 : d-1])`) [00:15:47]
+  - Previous Day High (`PDH`) and Previous Day Low (`PDL`) [00:16:10]
+- **Entry Rules (Long):**
+  1. **Pre-Market Universe Filter:** Stock satisfies the `NR7` condition on the daily chart [00:15:19].
+  2. Mark `PDH` and `PDL` [00:16:10].
+  3. Enter Long when intraday price breaks above `PDH` (`Close > PDH` or `High > PDH`) [00:16:10].
+- **Entry Rules (Short):**
+  1. **Pre-Market Universe Filter:** Stock satisfies the `NR7` condition on the daily chart [00:15:19].
+  2. Mark `PDH` and `PDL` [00:16:10].
+  3. Enter Short when intraday price breaks below `PDL` (`Close < PDL` or `Low < PDL`) [00:16:16].
+- **Stop-Loss:** Inherits PRB (Strategy 08) rules — just below previous candle low (`Low[t-1]`) for Longs or above `High[t-1]` for Shorts (`~0.4%` proxy) [00:16:22].
+- **Target / Exit:** Inherits PRB (Strategy 08) rules — `1:1.5` to `1:2` Risk-to-Reward; intraday square-off at `3:15 PM IST` [00:16:22].
+- **Time / Regime Filters:** Inherits PRB (Strategy 08) window — `9:30 AM – 3:00 PM IST` (avoid first 15m and last 30m).
+- **Backtest Result (NSE 5m, after 0.08% costs):**
+  - Trades: 282 | Win Rate: 33.7% | Profit Factor: 0.57 | Max DD: 34.31%
+
+
+## Strategy 11: Volume-Shock (RVOL Screener) + ORB/VWAP Price Action Probability Model
+- **Source:** Custom NSE Institutional Relative Volume & Price Action Probability Scanner
+- **Status:** `VERIFIED`
+- **Market:** NSE Equities (Intraday)
+- **Timeframe:** 5m execution on 15m Opening Range + Time-of-Day RVOL Screener
+- **Indicators & Parameters:**
+  - Time-of-Day Relative Volume: `RVOL_TOD >= 1.5` (cumulative intraday volume vs 10-day same-time average)
+  - 5m Bar Volume Expansion: `Vol_5m >= 1.2x SMA(Volume, 20)`
+  - Session `VWAP`, 15m Opening Range (`ORH`, `ORL`), Opening Gap alignment, `EMA(20)`, `Supertrend(10,3)`, Candle Body & Close-in-Range ratio
+  - Calibrated Win Probability Gate: `Probability >= 55%` (20%–90% calibrated score; >=70% denotes High Conviction)
+- **Entry Rules (Long):**
+  1. **Screener Filter:** Stock passes `RVOL_TOD >= 1.5` and `Vol_5m >= 1.2x SMA(Volume, 20)`.
+  2. **Price Action Trigger:** Bullish 5m close breaks above `ORH` (`Close > ORH`, `Close > Open`) while holding `Close > VWAP`.
+  3. **Probability Gate:** Computed confluence `Probability >= 55%`.
+- **Entry Rules (Short):**
+  1. **Screener Filter:** Stock passes `RVOL_TOD >= 1.5` and `Vol_5m >= 1.2x SMA(Volume, 20)`.
+  2. **Price Action Trigger:** Bearish 5m close breaks below `ORL` (`Close < ORL`, `Close < Open`) while holding `Close < VWAP`.
+  3. **Probability Gate:** Computed confluence `Probability >= 55%`.
+- **Stop-Loss:** `0.8%` from entry (clears 5m opening noise wicks).
+- **Target / Exit:** `1.6%` from entry (`1:2` Risk-to-Reward); max 1 setup/day per stock; intraday square-off at `3:15 PM IST`.
+- **Time / Regime Filters:** `9:30 AM – 11:30 AM IST` morning institutional momentum window.
+- **Backtest Result (NSE 5m, after 0.08% costs):**
+  - Trades: 110 | Win Rate: 50.9% | Profit Factor: 1.53 | Max DD: 5.45%
+
+
+## Strategy 11: Volume-Shock (RVOL Screener) + ORB/VWAP Price Action Probability Model
+- **Source:** Custom NSE Institutional Relative Volume & Price Action Probability Scanner
+- **Status:** `TESTING`
+- **Market:** NSE Equities (Intraday)
+- **Timeframe:** 5m execution on 15m Opening Range + Time-of-Day RVOL Screener
+- **Indicators & Parameters:**
+  - Time-of-Day Relative Volume: `RVOL_TOD >= 1.5` (cumulative intraday volume vs 10-day same-time average)
+  - 5m Bar Volume Expansion: `Vol_5m >= 1.2x SMA(Volume, 20)`
+  - Session `VWAP`, 15m Opening Range (`ORH`, `ORL`), Opening Gap alignment, `EMA(20)`, `Supertrend(10,3)`, Candle Body & Close-in-Range ratio
+  - Calibrated Win Probability Gate: `Probability >= 55%` (20%–90% calibrated score; >=70% denotes High Conviction)
+- **Entry Rules (Long):**
+  1. **Screener Filter:** Stock passes `RVOL_TOD >= 1.5` and `Vol_5m >= 1.2x SMA(Volume, 20)`.
+  2. **Price Action Trigger:** Bullish 5m close breaks above `ORH` (`Close > ORH`, `Close > Open`) while holding `Close > VWAP`.
+  3. **Probability Gate:** Computed confluence `Probability >= 55%`.
+- **Entry Rules (Short):**
+  1. **Screener Filter:** Stock passes `RVOL_TOD >= 1.5` and `Vol_5m >= 1.2x SMA(Volume, 20)`.
+  2. **Price Action Trigger:** Bearish 5m close breaks below `ORL` (`Close < ORL`, `Close < Open`) while holding `Close < VWAP`.
+  3. **Probability Gate:** Computed confluence `Probability >= 55%`.
+- **Stop-Loss:** `0.8%` from entry (clears 5m opening noise wicks).
+- **Target / Exit:** `1.6%` from entry (`1:2` Risk-to-Reward); max 1 setup/day per stock; intraday square-off at `3:15 PM IST`.
+- **Time / Regime Filters:** `9:30 AM – 11:30 AM IST` morning institutional momentum window.
+- **Backtest Result (NSE 5m, after 0.08% costs):**
+  - Trades: TBD | Win Rate: TBD | Profit Factor: TBD | Max DD: TBD
