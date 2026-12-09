@@ -29,6 +29,8 @@ import requests
 from dotenv import load_dotenv
 from youtube_transcript_api import YouTubeTranscriptApi
 
+from core.universe import is_liquid_nse_symbol
+
 logger = logging.getLogger(__name__)
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -438,6 +440,14 @@ def _extract_json_payload(raw_text: str) -> dict[str, Any]:
     raise ValueError(f"Unexpected JSON root type: {type(parsed).__name__}")
 
 
+_NSE_SYMBOL_ALIASES: dict[str, str] = {
+    "DATAPATTERNS": "DATAPATTNS",
+    "BAJAJAUTO": "BAJAJ-AUTO",
+    "TATAMOTOR": "TATAMOTORS",
+    "MAHINDRA": "M&M",
+}
+
+
 def _normalize_symbol(raw_symbol: object) -> str | None:
     """Normalize NSE stock ticker and reject indices/non-equities."""
     if not isinstance(raw_symbol, str):
@@ -450,6 +460,7 @@ def _normalize_symbol(raw_symbol: object) -> str | None:
         if sym.endswith(suffix):
             sym = sym[: -len(suffix)]
     sym = re.sub(r"[^A-Z0-9&-]", "", sym)
+    sym = _NSE_SYMBOL_ALIASES.get(sym, sym)
     if not sym or len(sym) > 20 or sym in EXCLUDED_NON_EQUITY_SYMBOLS:
         return None
     return sym
@@ -829,12 +840,16 @@ def rank_watchlist(
     mentions: list[StockMention],
     top_n: int = 15,
     exclude_symbols: set[str] | list[str] | tuple[str, ...] | None = None,
+    liquid_only: bool = False,
 ) -> list[WatchlistEntry]:
     """Aggregate, score, and rank the Top N NSE equities in play."""
     excluded = {s.strip().upper().removesuffix("-EQ") for s in (exclude_symbols or []) if s}
     grouped: dict[str, list[StockMention]] = defaultdict(list)
     for mention in mentions:
         if mention.symbol in excluded:
+            continue
+        if liquid_only and not is_liquid_nse_symbol(mention.symbol):
+            logger.info("Skipped non-liquid/non-F&O mention %s (LIQUID_UNIVERSE_ONLY enabled).", mention.symbol)
             continue
         grouped[mention.symbol].append(mention)
 
@@ -909,6 +924,7 @@ def run_premarket_pipeline(
     dry_run: bool = False,
     env_path: str | Path | None = None,
     exclude_symbols: set[str] | list[str] | tuple[str, ...] | None = None,
+    liquid_only: bool = False,
 ) -> dict[str, Any]:
     """Execute the full Phase 2 pre-market pipeline and write watchlist JSON."""
     load_dotenv(dotenv_path=env_path, override=False)
@@ -977,6 +993,7 @@ def run_premarket_pipeline(
             mentions,
             top_n=max(len(mentions), eff_top_n),
             exclude_symbols=exclude_symbols,
+            liquid_only=liquid_only,
         )
         limit = max(1, eff_top_n)
         watchlist = all_ranked[:limit]

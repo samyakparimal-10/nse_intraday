@@ -248,6 +248,31 @@ class SignalDatabase:
                 except sqlite3.IntegrityError:
                     return None
 
+    def update_signal_stop_loss(
+        self,
+        signal_id: int,
+        stop_loss: float,
+    ) -> dict[str, Any]:
+        """Persist updated stop-loss (e.g. breakeven lock or trailing stop) on an OPEN signal."""
+        ph = self._ph
+        sql = f"UPDATE signals SET stop_loss = {ph} WHERE id = {ph}"
+        params = (stop_loss, signal_id)
+
+        with self._lock:
+            if self.is_postgres:
+                with self._connect_postgres() as conn, conn.cursor() as cur:
+                    cur.execute(sql, params)
+                    cur.execute("SELECT * FROM signals WHERE id = %s", (signal_id,))
+                    row = cur.fetchone()
+                    conn.commit()
+                    return self._row_to_dict(row)
+
+            with self._connect_sqlite() as conn:
+                conn.execute(sql, params)
+                conn.commit()
+                row = conn.execute("SELECT * FROM signals WHERE id = ?", (signal_id,)).fetchone()
+                return self._row_to_dict(row)
+
     def update_signal_close(
         self,
         signal_id: int,

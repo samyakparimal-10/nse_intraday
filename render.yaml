@@ -31,12 +31,30 @@ services:
       - key: TELEGRAM_CHAT_ID
         sync: false
       - key: MIN_STOCK_PRICE
-        value: "0"
+        value: "100"
       - key: MAX_STOCK_PRICE
-        value: "2000"
+        value: "3500"
       - key: MAX_CAPITAL_PER_TRADE
         value: "2000"
       - key: INTRADAY_LEVERAGE
         value: "5"
+      - key: RISK_PER_TRADE_INR
+        value: "150"
+      - key: MAX_TRADES_PER_DAY
+        value: "4"
+      - key: MAX_OPEN_TRADES
+        value: "2"
+      - key: DAILY_MAX_LOSS_R
+        value: "2.0"
+      - key: MAX_SECTOR_POSITIONS
+        value: "2"
+      - key: NIFTY_REGIME_FILTER
+        value: "true"
+      - key: LIQUID_UNIVERSE_ONLY
+        value: "true"
+      - key: ENABLE_BREAKEVEN_LOCK
+        value: "true"
+      - key: LIVE_COST_PCT
+        value: "0.0007"
       - key: STOCK_STALE_MINUTES
         value: "60"

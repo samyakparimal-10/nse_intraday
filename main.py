@@ -30,14 +30,16 @@ from core.exporter import export_all_reports
 from core.notifier import TelegramNotifier
 from core.premarket_ai import run_premarket_pipeline
 from core.risk_manager import RiskManager, round_to_tick
-from core.shoonya_auth import ShoonyaAuthManager, ShoonyaConfig, resolve_nse_equity_tokens
+from core.shoonya_auth import ShoonyaAuthManager, ShoonyaConfig, resolve_nifty50_token, resolve_nse_equity_tokens
 from core.shoonya_feed import Candle, ShoonyaWebSocketFeed, parse_shoonya_tpseries
 from core.silent_tester import start_silent_tester_background
 from core.strategy import (
     IntradayStrategy,
+    MarketRegime,
     WatchlistItem,
     compute_atr,
     compute_session_vwap,
+    evaluate_nifty_regime,
     load_reserve_pool,
     load_watchlist,
     normalize_candles_df,
@@ -59,7 +61,7 @@ def is_trading_day(dt_ist: datetime) -> bool:
 def seed_historical_5m_candles(
     api: Any,
     instruments: dict[str, dict[str, str]],
-    lookback_days: int = 4,
+    lookback_days: int = 14,
     now_ist: datetime | None = None,
 ) -> dict[str, pd.DataFrame]:
     """Fetch 5-minute historical warm-up candles once at startup for ATR/AvgVol baselines."""
@@ -117,6 +119,7 @@ class TradingBotOrchestrator:
         self._retired_symbols: set[str] = set()
         self._feed: ShoonyaWebSocketFeed | None = None
         self._silent_tester_thread: threading.Thread | None = None
+        self._daily_halt_notified_date: str = ""
         self._stop_event = threading.Event()
 
     def start_silent_tester(self, api: Any = None) -> threading.Thread | None:
@@ -196,6 +199,7 @@ class TradingBotOrchestrator:
             sources_path=self.settings.sources_path,
             output_path=self.settings.watchlist_path,
             exclude_symbols=exclude_symbols,
+            liquid_only=self.settings.liquid_universe_only,
         )
         if self.settings.database_url and self.settings.watchlist_path.exists():
             try:
@@ -247,27 +251,47 @@ class TradingBotOrchestrator:
 
         plan = self.risk_manager.evaluate_and_register(ev.signal)
         if plan is None:
+            reason = getattr(self.risk_manager, "last_block_reason", "")
+            date_str = candle.timestamp.astimezone(IST).strftime("%Y-%m-%d")
+            if "Daily loss limit reached" in reason and self._daily_halt_notified_date != date_str:
+                self._daily_halt_notified_date = date_str
+                self.notifier.send_message(f"🛑 <b>PORTFOLIO KILL-SWITCH ACTIVE</b>\n{reason}")
             return
 
         tracked = self.tracker.log_signal(plan)
         if tracked is not None:
             logger.info(
-                "NEW SIGNAL #%d: %s Entry=%.2f SL=%.2f Target=%.2f",
+                "NEW SIGNAL #%d: %s Entry=%.2f SL=%.2f Target=%.2f Qty=%d",
                 tracked.id,
                 plan.symbol,
                 plan.entry_price,
                 plan.stop_loss,
                 plan.target_price,
+                tracked.simulated_qty,
             )
             self.notifier.send_trade_card(
                 plan,
                 signal_id=tracked.id,
                 max_capital=self.settings.max_capital_per_trade,
                 leverage=self.settings.intraday_leverage,
+                risk_per_trade=self.settings.risk_per_trade_inr,
             )
+
+    def _current_nifty_regime(self) -> MarketRegime | None:
+        if not self.settings.nifty_regime_filter:
+            return None
+        with self._history_lock:
+            nifty_df = self._candles_5m.get("NIFTY50")
+            df_copy = nifty_df.copy() if nifty_df is not None else None
+        return evaluate_nifty_regime(df_copy, market_open=self.settings.market_open)
 
     def handle_closed_candle(self, candle: Candle) -> None:
         """Process a completed 1m or 5m candle from the WebSocket feed across timeframes."""
+        if candle.symbol == "NIFTY50":
+            if candle.timeframe == "5m":
+                self._append_5m_candle(candle)
+            return
+
         # Monitor OPEN signals on every completed 1m candle for fast SL/Target tracking.
         if candle.timeframe == "1m":
             transitions = self.tracker.on_candle(
@@ -277,11 +301,17 @@ class TradingBotOrchestrator:
                 close=candle.close,
                 timestamp=candle.timestamp,
             )
+            for trail_sig, stage_label in self.tracker.drain_trail_updates():
+                self.notifier.send_trail_alert(trail_sig, stage_label)
             for sig in transitions:
                 self.notifier.send_outcome_alert(sig)
             if self.strategy.has_verified_1m_strategies():
                 df_1m = self._append_candle(self._candles_1m, candle)
-                ev_1m = self.strategy.evaluate_1m_symbol(candle.symbol, df_1m)
+                ev_1m = self.strategy.evaluate_1m_symbol(
+                    candle.symbol,
+                    df_1m,
+                    market_regime=self._current_nifty_regime(),
+                )
                 if ev_1m is not None:
                     self._dispatch_signal_evaluation(candle, ev_1m)
             return
@@ -297,11 +327,17 @@ class TradingBotOrchestrator:
             close=candle.close,
             timestamp=candle.timestamp,
         )
+        for trail_sig, stage_label in self.tracker.drain_trail_updates():
+            self.notifier.send_trail_alert(trail_sig, stage_label)
         for sig in transitions:
             self.notifier.send_outcome_alert(sig)
 
         df_5m = self._append_5m_candle(candle)
-        ev = self.strategy.evaluate_symbol(candle.symbol, df_5m)
+        ev = self.strategy.evaluate_symbol(
+            candle.symbol,
+            df_5m,
+            market_regime=self._current_nifty_regime(),
+        )
         self._dispatch_signal_evaluation(candle, ev)
 
     def _filter_instruments_by_price(
@@ -384,6 +420,19 @@ class TradingBotOrchestrator:
             return False
 
         start_ts = datetime.now(IST)
+        ws_instruments = dict(instruments)
+        if self.settings.nifty_regime_filter:
+            try:
+                nifty_meta = resolve_nifty50_token(api)
+                if nifty_meta is not None:
+                    nifty_key = f"NSE|{nifty_meta['token']}"
+                    nifty_seeded = seed_historical_5m_candles(api, {nifty_key: nifty_meta})
+                    seeded["NIFTY50"] = nifty_seeded.get("NIFTY50", pd.DataFrame())
+                    ws_instruments[nifty_key] = nifty_meta
+                    logger.info("Subscribed NIFTY 50 (%s) for live market regime filter.", nifty_key)
+            except Exception as exc:
+                logger.warning("Failed initializing NIFTY 50 regime feed: %s", exc)
+
         with self._history_lock:
             self._candles_5m = seeded
             self._active_instruments = dict(instruments)
@@ -391,7 +440,7 @@ class TradingBotOrchestrator:
 
         self._feed = ShoonyaWebSocketFeed(
             api=api,
-            instruments=instruments,
+            instruments=ws_instruments,
             timeframes=("1m", "5m"),
             on_candle_close=self.handle_closed_candle,
         )

@@ -187,6 +187,10 @@ class SilentTestResult:
     passed: bool
     new_status: str
     rejection_reasons: list[str]
+    is_profit_factor: float = 0.0
+    oos_profit_factor: float = 0.0
+    oos_win_rate_pct: float = 0.0
+    stress_profit_factor: float = 0.0
 
 
 def _slugify(text: str) -> str:
@@ -2571,6 +2575,52 @@ def _compute_max_drawdown_pct(trades: list[SimulatedTrade]) -> float:
     return round(max_dd, 2)
 
 
+def _compute_profit_metrics(
+    returns_pct: list[float],
+) -> tuple[float, float, float]:
+    """Return (win_rate_pct, profit_factor, net_pnl_pct) for a list of trade returns."""
+    n = len(returns_pct)
+    if n == 0:
+        return 0.0, 0.0, 0.0
+    wins = sum(1 for r in returns_pct if r > 0)
+    win_rate = round((wins / n) * 100.0, 2)
+    gross_profit = sum(r for r in returns_pct if r > 0)
+    gross_loss = abs(sum(r for r in returns_pct if r < 0))
+    if gross_loss > 0:
+        pf = round(gross_profit / gross_loss, 2)
+    elif gross_profit > 0:
+        pf = 99.99
+    else:
+        pf = 0.0
+    return win_rate, pf, round(sum(returns_pct), 2)
+
+
+def evaluate_walk_forward_and_stress(
+    trades: list[SimulatedTrade],
+    train_ratio: float = 0.70,
+) -> tuple[float, float, float, float]:
+    """Compute chronological IS (70%) PF, OOS (30%) PF & WR, and 2x-slippage stress PF."""
+    if not trades:
+        return 0.0, 0.0, 0.0, 0.0
+    ordered = sorted(trades, key=lambda t: (t.date_ist, t.entry_time))
+    stress_returns = [
+        ((t.gross_pnl_per_share - 2.0 * t.cost_per_share) / t.entry_price) * 100.0
+        if t.entry_price > 0
+        else 0.0
+        for t in ordered
+    ]
+    _, stress_pf, _ = _compute_profit_metrics(stress_returns)
+
+    split_idx = int(len(ordered) * train_ratio)
+    if len(ordered) < 10 or split_idx < 5 or (len(ordered) - split_idx) < 3:
+        all_wr, all_pf, _ = _compute_profit_metrics([t.net_return_pct for t in ordered])
+        return all_pf, all_pf, all_wr, stress_pf
+
+    _, is_pf, _ = _compute_profit_metrics([t.net_return_pct for t in ordered[:split_idx]])
+    oos_wr, oos_pf, _ = _compute_profit_metrics([t.net_return_pct for t in ordered[split_idx:]])
+    return is_pf, oos_pf, oos_wr, stress_pf
+
+
 def backtest_kb_strategy(
     kb_strategy: KBStrategy,
     historical_data: dict[str, pd.DataFrame],
@@ -2579,6 +2629,9 @@ def backtest_kb_strategy(
     min_tuning_profit_factor: float = SILENT_TUNING_MIN_PROFIT_FACTOR,
     min_win_rate_pct: float = SILENT_MIN_WIN_RATE_PCT,
     min_trades: int = SILENT_MIN_TRADES,
+    require_walk_forward: bool = False,
+    require_stress_pass: bool = False,
+    min_stress_pf: float = 1.15,
 ) -> SilentTestResult:
     """Evaluate a KBStrategy across historical 5m candles and assign 3-tier status."""
     all_trades: list[SimulatedTrade] = []
@@ -2634,19 +2687,11 @@ def backtest_kb_strategy(
     total_trades = len(all_trades)
     wins = sum(1 for t in all_trades if t.net_pnl_per_share > 0)
     losses = sum(1 for t in all_trades if t.net_pnl_per_share <= 0)
-    win_rate_pct = round((wins / total_trades) * 100.0, 2) if total_trades > 0 else 0.0
-
-    gross_profit = sum(t.net_return_pct for t in all_trades if t.net_return_pct > 0)
-    gross_loss = abs(sum(t.net_return_pct for t in all_trades if t.net_return_pct < 0))
-    if gross_loss > 0:
-        profit_factor = round(gross_profit / gross_loss, 2)
-    elif gross_profit > 0:
-        profit_factor = 99.99
-    else:
-        profit_factor = 0.0
-
-    net_pnl_pct = round(sum(t.net_return_pct for t in all_trades), 2)
+    win_rate_pct, profit_factor, net_pnl_pct = _compute_profit_metrics(
+        [t.net_return_pct for t in all_trades]
+    )
     max_dd_pct = _compute_max_drawdown_pct(all_trades)
+    is_pf, oos_pf, oos_wr, stress_pf = evaluate_walk_forward_and_stress(all_trades)
 
     reasons: list[str] = []
     if kb_strategy.rule_kind == "unsupported":
@@ -2659,7 +2704,20 @@ def backtest_kb_strategy(
         reasons.append(f"profit_factor {profit_factor:.2f} < {min_tuning_profit_factor:.2f}")
         new_status = "REJECTED"
     elif profit_factor >= min_profit_factor and win_rate_pct >= min_win_rate_pct:
-        new_status = "VERIFIED"
+        wf_ok = (not require_walk_forward) or (is_pf >= min_profit_factor and oos_pf >= min_profit_factor)
+        stress_ok = (not require_stress_pass) or (stress_pf >= min_stress_pf)
+        if wf_ok and stress_ok:
+            new_status = "VERIFIED"
+        else:
+            if not wf_ok:
+                reasons.append(
+                    f"walk-forward failed (IS PF={is_pf:.2f}, OOS PF={oos_pf:.2f} < {min_profit_factor:.2f})"
+                )
+            if not stress_ok:
+                reasons.append(
+                    f"2x slippage stress failed (stress PF={stress_pf:.2f} < {min_stress_pf:.2f})"
+                )
+            new_status = "NEEDS_TUNING"
     else:
         if profit_factor < min_profit_factor:
             reasons.append(
@@ -2684,6 +2742,10 @@ def backtest_kb_strategy(
         passed=passed,
         new_status=new_status,
         rejection_reasons=reasons,
+        is_profit_factor=is_pf,
+        oos_profit_factor=oos_pf,
+        oos_win_rate_pct=oos_wr,
+        stress_profit_factor=stress_pf,
     )
 
 
@@ -2809,13 +2871,16 @@ def run_silent_tests(
     watchlist_path: str | Path = DEFAULT_WATCHLIST_PATH,
     rejected_log_path: str | Path = DEFAULT_REJECTED_LOG_PATH,
     cache_dir: str | Path = DEFAULT_HISTORICAL_DIR,
-    lookback_days: int = 60,
+    lookback_days: int = 120,
     use_cache: bool = True,
     api: Any = None,
     historical_data: dict[str, pd.DataFrame] | None = None,
     slippage_tax_pct: float = DEFAULT_SLIPPAGE_TAX_PCT,
     max_symbols: int = 50,
     offline: bool = False,
+    min_trades: int = SILENT_MIN_TRADES,
+    require_walk_forward: bool = False,
+    require_stress_pass: bool = False,
 ) -> list[SilentTestResult]:
     """Backtest every Status: TESTING strategy in knowledge_base.md across 30–50 NSE stocks."""
     kb_file = Path(kb_path)
@@ -2872,6 +2937,9 @@ def run_silent_tests(
             kb_strategy=kb_strat,
             historical_data=historical_data,
             slippage_tax_pct=slippage_tax_pct,
+            min_trades=min_trades,
+            require_walk_forward=require_walk_forward,
+            require_stress_pass=require_stress_pass,
         )
         results.append(res)
 
@@ -2979,8 +3047,11 @@ def _main() -> None:
     parser.add_argument("--watchlist", default=str(DEFAULT_WATCHLIST_PATH), help="Optional watchlist path")
     parser.add_argument("--rejected-log", default=str(DEFAULT_REJECTED_LOG_PATH), help="Path to rejected_log.csv")
     parser.add_argument("--cache-dir", default=str(DEFAULT_HISTORICAL_DIR), help="Directory for offline 5m CSVs")
-    parser.add_argument("--lookback-days", type=int, default=60, help="Lookback calendar days for 5m history")
+    parser.add_argument("--lookback-days", type=int, default=120, help="Lookback calendar days for 5m history")
     parser.add_argument("--max-symbols", type=int, default=50, help="Number of Nifty 50 symbols to test (30-50)")
+    parser.add_argument("--min-trades", type=int, default=SILENT_MIN_TRADES, help="Minimum trades required to verify")
+    parser.add_argument("--walk-forward", action="store_true", help="Enforce 70/30 IS/OOS walk-forward PF pass")
+    parser.add_argument("--stress-test", action="store_true", help="Enforce 2x slippage/cost stress PF >= 1.15")
     parser.add_argument("--no-cache", action="store_true", help="Ignore cached 5m CSVs and fetch fresh from Shoonya")
     parser.add_argument("--offline", action="store_true", help="Only use cached data/historical CSVs (no broker network calls)")
     args = parser.parse_args()
@@ -2994,6 +3065,9 @@ def _main() -> None:
         use_cache=not args.no_cache,
         max_symbols=args.max_symbols,
         offline=args.offline,
+        min_trades=args.min_trades,
+        require_walk_forward=args.walk_forward,
+        require_stress_pass=args.stress_test,
     )
     if not results:
         print("No Status: TESTING strategies evaluated.")
@@ -3003,7 +3077,8 @@ def _main() -> None:
         print(
             f"[{res.new_status}] {res.strategy_name} | Stocks={len(res.symbols)} | "
             f"Trades={res.total_trades} | WR={res.win_rate_pct:.1f}% | "
-            f"PF={res.profit_factor:.2f} | MaxDD={res.max_drawdown_pct:.2f}%"
+            f"PF={res.profit_factor:.2f} | OOS_PF={res.oos_profit_factor:.2f} | "
+            f"Stress2x_PF={res.stress_profit_factor:.2f} | MaxDD={res.max_drawdown_pct:.2f}%"
         )
 
 

@@ -1185,3 +1185,100 @@ def test_ict_tools_breaker_displacement_ote_smt_and_strategy_13(tmp_path: Path) 
     assert p13[0].timeframe == "5m"
     assert p13[0].params["include_cdhl"] is True
     assert p13[0].params["require_1h_htf"] is True
+
+
+def test_smc_unblocked_on_neutral_or_wrong_news_bias_and_vwap_sl_floor(tmp_path: Path) -> None:
+    from core.premarket_ai import _normalize_symbol
+
+    assert _normalize_symbol("DATAPATTERNS") == "DATAPATTNS"
+    assert _normalize_symbol("BAJAJAUTO") == "BAJAJ-AUTO"
+
+    # Build 25 sessions of Strategy 12 PDL sweep + CHoCH (BUY setup) on neutral/BEARISH news bias!
+    rows: list[dict] = []
+    base = datetime(2026, 9, 1, 9, 15, tzinfo=IST)
+    d = 0
+    gen = 0
+    pdl_prev = 1000.0
+    while gen < 25:
+        day = base + timedelta(days=d)
+        d += 1
+        if day.weekday() >= 5:
+            continue
+        gen += 1
+        vol = 5000.0 if gen <= 10 else 15000.0 * (1.25 ** (gen - 11))
+        anchor = pdl_prev + 2.0
+        for b in range(4):
+            rows.append({
+                "timestamp": day + timedelta(minutes=5 * b),
+                "open": anchor,
+                "high": anchor + 1.5,
+                "low": anchor - 0.5,
+                "close": anchor,
+                "volume": vol,
+            })
+        if gen > 10:
+            sweep_low = pdl_prev - 1.5
+            rows.append({"timestamp": day + timedelta(minutes=20), "open": pdl_prev + 1.0, "high": pdl_prev + 1.2, "low": sweep_low, "close": pdl_prev + 0.3, "volume": vol})
+            rows.append({"timestamp": day + timedelta(minutes=25), "open": pdl_prev + 0.5, "high": anchor + 3.0, "low": pdl_prev + 0.4, "close": anchor + 2.5, "volume": vol * 1.5})
+            rows.append({"timestamp": day + timedelta(minutes=30), "open": anchor + 2.5, "high": anchor + 18.0, "low": anchor + 2.0, "close": anchor + 16.0, "volume": vol})
+            pdl_prev = sweep_low
+        else:
+            pdl_prev = anchor - 0.5
+
+    df_smc = normalize_candles_df(pd.DataFrame(rows).set_index("timestamp"))
+    kb_file = tmp_path / "kb_smc.md"
+    kb_file.write_text(
+        """## Strategy 12: SMC PDH/PDL Liquidity Sweep + Displacement CHoCH & FVG/OB
+- **Source:** SMC Guide
+- **Status:** `VERIFIED`
+- **Market:** NSE Equities (Intraday)
+- **Timeframe:** 5m
+- **Indicators & Parameters:**
+  - `RVOL_TOD >= 1.3`, `Session VWAP`
+- **Entry Rules (Long):** Sweep PDL -> CHoCH
+- **Entry Rules (Short):** Sweep PDH -> CHoCH
+- **Stop-Loss:** Sweep extreme +/- 0.1 * ATR(14)
+- **Target / Exit:** `1:2` Risk-to-Reward
+- **Time / Regime Filters:** `9:30 AM – 1:00 PM IST`
+""",
+        encoding="utf-8",
+    )
+
+    # Even if news sentiment was mislabeled BEARISH or NEUTRAL, self-directional SMC still triggers BUY
+    for sent in ("BEARISH", "NEUTRAL"):
+        strat = IntradayStrategy(
+            settings=Settings(knowledge_base_path=kb_file, max_stock_price=2000.0, strategy_mode="balanced"),
+            watchlist={"RELIANCE": WatchlistItem("RELIANCE", sent, 0.9, 0.9, "News")},
+        )
+        ev = strat.evaluate_symbol("RELIANCE", df_smc.iloc[:-1])
+        assert ev.triggered is True
+        assert ev.signal is not None
+        assert ev.signal.direction == "BUY"
+        assert ev.signal.setup_type.startswith("KB_STRATEGY_12")
+
+    # Verify VWAP_TREND enforces >= 0.55% stop-loss floor on tight ATR bars
+    tight_rows = []
+    t0 = datetime(2026, 9, 1, 9, 15, tzinfo=IST)
+    for b in range(25):
+        ts = t0 + timedelta(minutes=5 * b)
+        c = 1000.0 + (0.05 * b if b < 24 else 1.5)
+        tight_rows.append({
+            "timestamp": ts,
+            "open": c - 0.1,
+            "high": 1003.0 if b == 0 else (c + 0.1),  # ORH=1003 prevents strict ORB breakout
+            "low": c - 0.4 if b == 24 else (c - 0.2),
+            "close": c,
+            "volume": 20000.0 if b == 24 else 10000.0,
+        })
+    empty_kb = tmp_path / "empty_kb.md"
+    empty_kb.write_text("", encoding="utf-8")
+    strat_bal = IntradayStrategy(
+        settings=Settings(knowledge_base_path=empty_kb, strategy_mode="balanced", max_stock_price=2000.0),
+        watchlist={"INFY": WatchlistItem("INFY", "BULLISH", 0.9, 0.9, "News")},
+    )
+    ev_tight = strat_bal.evaluate_symbol("INFY", normalize_candles_df(pd.DataFrame(tight_rows).set_index("timestamp")))
+    assert ev_tight.triggered is True
+    assert ev_tight.signal is not None
+    assert ev_tight.signal.setup_type == "VWAP_TREND"
+    assert ev_tight.signal.suggested_stop_loss is not None
+    assert (ev_tight.signal.entry_price - ev_tight.signal.suggested_stop_loss) / ev_tight.signal.entry_price >= 0.0054

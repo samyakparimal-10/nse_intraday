@@ -17,6 +17,7 @@ from pathlib import Path
 from config.settings import IST, Settings
 from core.db import SignalDatabase, resolve_database_url
 from core.strategy import StrategySignal
+from core.universe import get_symbol_sector
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,66 @@ class TradePlan:
     premarket_score: float
     catalyst: str
     setup_type: str = "ORB_BREAKOUT"
+    suggested_qty: int = 1
+    risk_inr: float = 0.0
+    margin_used: float = 0.0
+    sector: str = "OTHER"
+
+
+@dataclass(frozen=True)
+class PositionSizing:
+    """Margin-capped constant-risk intraday quantity calculation."""
+
+    qty: int
+    buying_power: float
+    margin_used: float
+    risk_inr: float
+    rejected_reason: str = ""
+
+
+def compute_position_sizing(
+    entry_price: float,
+    risk_per_share: float,
+    max_capital_per_trade: float = 2000.0,
+    intraday_leverage: float = 5.0,
+    risk_per_trade_inr: float = 0.0,
+) -> PositionSizing:
+    """Compute share quantity capped by both 5x MIS margin and constant rupee risk."""
+    buying_power = max(0.0, float(max_capital_per_trade) * max(1.0, float(intraday_leverage)))
+    if entry_price <= 0:
+        return PositionSizing(0, buying_power, 0.0, 0.0, "Non-positive entry price")
+
+    qty_margin = int(buying_power // entry_price) if buying_power > 0 else 1
+    eff_lev = max(1.0, float(intraday_leverage))
+
+    if risk_per_trade_inr > 0 and risk_per_share > 0:
+        if buying_power > 0 and qty_margin < 1:
+            return PositionSizing(
+                0,
+                buying_power,
+                0.0,
+                0.0,
+                f"1 share (₹{entry_price:,.2f}) exceeds buying power ₹{buying_power:,.0f}",
+            )
+        qty_risk = int(risk_per_trade_inr // risk_per_share)
+        if qty_risk < 1:
+            if risk_per_share > risk_per_trade_inr * 1.5:
+                return PositionSizing(
+                    0,
+                    buying_power,
+                    0.0,
+                    0.0,
+                    f"1-share risk ₹{risk_per_share:,.2f} exceeds 1.5x risk budget ₹{risk_per_trade_inr:,.0f}",
+                )
+            qty = 1
+        else:
+            qty = min(qty_risk, qty_margin) if buying_power > 0 else qty_risk
+    else:
+        qty = max(1, qty_margin)
+
+    margin_used = round((qty * entry_price) / eff_lev, 2)
+    risk_inr = round(qty * max(0.0, risk_per_share), 2)
+    return PositionSizing(qty=qty, buying_power=buying_power, margin_used=margin_used, risk_inr=risk_inr)
 
 
 def round_to_tick(price: float, tick_size: float = 0.05) -> float:
@@ -77,6 +138,7 @@ class RiskManager:
 
         self._lock = threading.RLock()
         self._alerted_by_date: dict[str, set[str]] = {}
+        self.last_block_reason: str = ""
         self._load_persisted_state()
 
     def _load_persisted_state(self) -> None:
@@ -172,15 +234,96 @@ class RiskManager:
         with self._lock:
             return set(self._alerted_by_date.get(date_ist, set()))
 
+    def check_portfolio_guardrails(
+        self,
+        symbol: str,
+        direction: str,
+        date_ist: str,
+    ) -> tuple[bool, str]:
+        """Check daily kill-switch, max trades/day, max open trades, and sector caps."""
+        sym = symbol.strip().upper().removesuffix("-EQ")
+        dir_norm = direction.strip().upper()
+        sector = get_symbol_sector(sym)
+
+        need_db = any(
+            v > 0
+            for v in (
+                self.settings.max_trades_per_day,
+                self.settings.max_open_trades,
+                self.settings.daily_max_loss_r,
+                self.settings.max_sector_positions,
+            )
+        )
+        if not need_db:
+            return True, ""
+
+        db = SignalDatabase(db_path=self.signals_db_path, database_url=self.database_url)
+        try:
+            today_rows = db.fetch_signals(date_ist=date_ist)
+        except Exception as exc:
+            logger.warning("Portfolio guardrail DB check failed: %s", exc)
+            today_rows = []
+
+        if self.settings.daily_max_loss_r > 0:
+            realized_r = sum(
+                float(r["r_multiple"])
+                for r in today_rows
+                if r.get("status") != "OPEN" and r.get("r_multiple") is not None
+            )
+            if realized_r <= -float(self.settings.daily_max_loss_r):
+                return (
+                    False,
+                    f"Daily loss limit reached ({realized_r:+.2f}R <= -{self.settings.daily_max_loss_r:.1f}R); halted for {date_ist}.",
+                )
+
+        if self.settings.max_trades_per_day > 0:
+            day_count = max(len(today_rows), len(self._alerted_by_date.get(date_ist, set())))
+            if day_count >= self.settings.max_trades_per_day:
+                return (
+                    False,
+                    f"Daily max trades cap reached ({day_count}/{self.settings.max_trades_per_day}).",
+                )
+
+        open_rows = [r for r in today_rows if r.get("status") == "OPEN"]
+        if self.settings.max_open_trades > 0 and len(open_rows) >= self.settings.max_open_trades:
+            return (
+                False,
+                f"Max concurrent open trades reached ({len(open_rows)}/{self.settings.max_open_trades}).",
+            )
+
+        if self.settings.max_sector_positions > 0 and sector != "OTHER":
+            same_sector_open = sum(
+                1
+                for r in open_rows
+                if str(r.get("direction", "")).upper() == dir_norm
+                and get_symbol_sector(str(r.get("symbol", ""))) == sector
+            )
+            if same_sector_open >= self.settings.max_sector_positions:
+                return (
+                    False,
+                    f"Sector correlation cap reached for {sector} {dir_norm} ({same_sector_open}/{self.settings.max_sector_positions}).",
+                )
+
+        return True, ""
+
     def evaluate_and_register(self, signal: StrategySignal) -> TradePlan | None:
-        """Build a TradePlan from a StrategySignal, returning None if duplicate for the day."""
+        """Build a TradePlan from a StrategySignal, enforcing dedup, sizing & portfolio caps."""
         sym = signal.symbol.strip().upper().removesuffix("-EQ")
         date_ist = self._normalize_date(signal.timestamp)
+        sector = get_symbol_sector(sym)
 
         with self._lock:
+            self.last_block_reason = ""
             day_set = self._alerted_by_date.setdefault(date_ist, set())
             if sym in day_set:
-                logger.info("Duplicate alert blocked for %s on %s.", sym, date_ist)
+                self.last_block_reason = f"Duplicate alert blocked for {sym} on {date_ist}."
+                logger.info(self.last_block_reason)
+                return None
+
+            ok_guard, guard_reason = self.check_portfolio_guardrails(sym, signal.direction, date_ist)
+            if not ok_guard:
+                self.last_block_reason = guard_reason
+                logger.info("Signal blocked for %s: %s", sym, guard_reason)
                 return None
 
             if (
@@ -215,6 +358,18 @@ class RiskManager:
                     direction=signal.direction,
                 )
 
+            sizing = compute_position_sizing(
+                entry_price=entry,
+                risk_per_share=risk,
+                max_capital_per_trade=self.settings.max_capital_per_trade,
+                intraday_leverage=self.settings.intraday_leverage,
+                risk_per_trade_inr=self.settings.risk_per_trade_inr,
+            )
+            if sizing.qty < 1:
+                self.last_block_reason = f"Position sizing rejected {sym}: {sizing.rejected_reason}"
+                logger.info(self.last_block_reason)
+                return None
+
             day_set.add(sym)
             self._save_dedup_cache()
 
@@ -236,4 +391,8 @@ class RiskManager:
             premarket_score=signal.premarket_score,
             catalyst=signal.catalyst,
             setup_type=signal.setup_type,
+            suggested_qty=sizing.qty,
+            risk_inr=sizing.risk_inr,
+            margin_used=sizing.margin_used,
+            sector=sector,
         )

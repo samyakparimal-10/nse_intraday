@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, time
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -73,6 +73,109 @@ class StrategyEvaluation:
     orb_breakout: bool = False
     above_vwap: bool = False
     volume_confirmed: bool = False
+
+
+@dataclass(frozen=True)
+class MarketRegime:
+    """Intraday NIFTY 50 market regime snapshot."""
+
+    bias: str  # "BULLISH", "BEARISH", "CHOP", or "NEUTRAL"
+    close: float
+    vwap: float
+    ema_20: float
+    move_from_vwap_pct: float
+    intraday_range_pct: float
+    avg_daily_range_pct: float
+
+
+def evaluate_nifty_regime(
+    nifty_5m: pd.DataFrame | None,
+    market_open: time = time(9, 15),
+    chop_after: time = time(11, 0),
+) -> MarketRegime | None:
+    """Classify current NIFTY 50 session regime (BULLISH, BEARISH, CHOP, NEUTRAL)."""
+    if nifty_5m is None or nifty_5m.empty:
+        return None
+    df = normalize_candles_df(nifty_5m)
+    if len(df) < 6:
+        return None
+    latest_ts = df.index[-1].to_pydatetime()
+    sess = df[(df.index.date == latest_ts.date()) & (df.index.time >= market_open)]
+    if sess.empty:
+        return None
+
+    close = float(sess.iloc[-1]["close"])
+    sess_open = float(sess.iloc[0]["open"])
+    sess_hi = float(sess["high"].max())
+    sess_lo = float(sess["low"].min())
+    intraday_range_pct = (sess_hi - sess_lo) / sess_open if sess_open > 0 else 0.0
+
+    # Index feed sometimes reports zero volume on Shoonya; fall back to equal-weight TWAP if cumsum == 0
+    if float(sess["volume"].sum()) > 0:
+        vwap_val = float(compute_session_vwap(sess).iloc[-1])
+    else:
+        tp = (sess["high"] + sess["low"] + sess["close"]) / 3.0
+        vwap_val = float(tp.expanding().mean().iloc[-1])
+
+    ema_val = float(compute_ema(df["close"], period=20).iloc[-1])
+    if np.isnan(vwap_val) or vwap_val <= 0 or np.isnan(ema_val):
+        return None
+
+    move_from_vwap_pct = (close - vwap_val) / vwap_val
+
+    prior = df[df.index.date < latest_ts.date()]
+    avg_daily_range_pct = 0.0
+    if not prior.empty:
+        daily_ranges = []
+        for _, grp in prior.groupby(prior.index.date):
+            op = float(grp.iloc[0]["open"])
+            if op > 0:
+                daily_ranges.append((float(grp["high"].max()) - float(grp["low"].min())) / op)
+        if daily_ranges:
+            avg_daily_range_pct = float(sum(daily_ranges[-5:]) / len(daily_ranges[-5:]))
+
+    if latest_ts.time() >= chop_after and avg_daily_range_pct > 0 and intraday_range_pct < 0.45 * avg_daily_range_pct:
+        bias = "CHOP"
+    elif move_from_vwap_pct <= -0.0012 and close < ema_val:
+        bias = "BEARISH"
+    elif move_from_vwap_pct >= 0.0012 and close > ema_val:
+        bias = "BULLISH"
+    else:
+        bias = "NEUTRAL"
+
+    return MarketRegime(
+        bias=bias,
+        close=round(close, 2),
+        vwap=round(vwap_val, 2),
+        ema_20=round(ema_val, 2),
+        move_from_vwap_pct=round(move_from_vwap_pct, 5),
+        intraday_range_pct=round(intraday_range_pct, 5),
+        avg_daily_range_pct=round(avg_daily_range_pct, 5),
+    )
+
+
+def _momentum_allowed_by_regime(direction: str, regime: MarketRegime | None) -> tuple[bool, str]:
+    """Return whether a breakout/trend entry in `direction` aligns with NIFTY regime."""
+    if regime is None:
+        return True, ""
+    if regime.bias == "CHOP":
+        return False, f"NIFTY regime CHOP (range {regime.intraday_range_pct * 100:.2f}% < 45% avg); blocking {direction} breakout."
+    if direction == "BUY" and regime.bias == "BEARISH":
+        return False, f"NIFTY BEARISH ({regime.move_from_vwap_pct * 100:+.2f}% vs VWAP & < EMA20); blocking BUY breakout."
+    if direction == "SELL" and regime.bias == "BULLISH":
+        return False, f"NIFTY BULLISH ({regime.move_from_vwap_pct * 100:+.2f}% vs VWAP & > EMA20); blocking SELL breakdown."
+    return True, ""
+
+
+def _smc_allowed_by_regime(direction: str, regime: MarketRegime | None) -> tuple[bool, str]:
+    """Allow mean-reversion liquidity sweeps unless fighting a runaway NIFTY trend."""
+    if regime is None:
+        return True, ""
+    if direction == "BUY" and regime.bias == "BEARISH" and regime.move_from_vwap_pct <= -0.004:
+        return False, f"Severe NIFTY sell-off ({regime.move_from_vwap_pct * 100:+.2f}% vs VWAP); skipping BUY sweep."
+    if direction == "SELL" and regime.bias == "BULLISH" and regime.move_from_vwap_pct >= 0.004:
+        return False, f"Severe NIFTY rally ({regime.move_from_vwap_pct * 100:+.2f}% vs VWAP); skipping SELL sweep."
+    return True, ""
 
 
 def _parse_watchlist_entries(raw_entries: list[Any]) -> dict[str, WatchlistItem]:
@@ -172,6 +275,20 @@ def compute_ema(series: pd.Series, period: int = 20) -> pd.Series:
     return series.ewm(span=period, min_periods=period, adjust=False).mean()
 
 
+_KB_RULE_PRIORITY: dict[str, int] = {
+    "ict_external_liquidity": 1,
+    "byr_momentum_breakout": 2,
+    "orb_breakout": 3,
+    "rvol_probability": 4,
+    "double_inverted_hammer": 5,
+    "smc_liquidity_sweep": 6,
+}
+
+_SELF_DIRECTIONAL_SMC_RULES: frozenset[str] = frozenset(
+    {"smc_liquidity_sweep", "ict_external_liquidity"}
+)
+
+
 class IntradayStrategy:
     """Evaluates completed 5-minute candles for strict ORB + VWAP + Volume + Bias confluence."""
 
@@ -201,10 +318,12 @@ class IntradayStrategy:
         if mtime_ns != self._kb_mtime_ns:
             from core.silent_tester import load_kb_strategies
 
-            self._verified_kb_strategies = load_kb_strategies(
+            loaded = load_kb_strategies(
                 kb_path=kb_path,
                 status_filter="VERIFIED",
             )
+            loaded.sort(key=lambda s: _KB_RULE_PRIORITY.get(getattr(s, "rule_kind", ""), 10))
+            self._verified_kb_strategies = loaded
             self._kb_mtime_ns = mtime_ns
         return self._verified_kb_strategies
 
@@ -212,7 +331,12 @@ class IntradayStrategy:
         """Return True if any VERIFIED KB strategy explicitly executes on 1m bars."""
         return any(getattr(s, "timeframe", "5m") == "1m" for s in self._get_verified_kb_strategies())
 
-    def evaluate_1m_symbol(self, symbol: str, candles_1m: pd.DataFrame) -> StrategyEvaluation | None:
+    def evaluate_1m_symbol(
+        self,
+        symbol: str,
+        candles_1m: pd.DataFrame,
+        market_regime: MarketRegime | None = None,
+    ) -> StrategyEvaluation | None:
         """Evaluate VERIFIED 1m KB strategies on completed 1-minute WebSocket bars."""
         if not self.has_verified_1m_strategies():
             return None
@@ -242,6 +366,7 @@ class IntradayStrategy:
             latest_atr=0.0 if np.isnan(latest_atr) else latest_atr,
             latest_ema=latest_close if np.isnan(latest_ema) else latest_ema,
             source_timeframe="1m",
+            market_regime=market_regime,
         )
 
     def _evaluate_verified_kb(
@@ -258,6 +383,7 @@ class IntradayStrategy:
         latest_atr: float,
         latest_ema: float,
         source_timeframe: str = "5m",
+        market_regime: MarketRegime | None = None,
     ) -> StrategyEvaluation | None:
         verified_strats = self._get_verified_kb_strategies()
         if not verified_strats:
@@ -272,12 +398,16 @@ class IntradayStrategy:
                 continue
             if source_timeframe != "1m" and strat_tf == "1m":
                 continue
-            if bias.sentiment == "BULLISH" and kb_strat.direction not in ("BUY", "BOTH"):
-                continue
-            if bias.sentiment == "BEARISH" and kb_strat.direction not in ("SELL", "BOTH"):
-                continue
+            is_self_dir_smc = getattr(kb_strat, "rule_kind", "") in _SELF_DIRECTIONAL_SMC_RULES
+            if not is_self_dir_smc:
+                if bias.sentiment not in ("BULLISH", "BEARISH"):
+                    continue
+                if bias.sentiment == "BULLISH" and kb_strat.direction not in ("BUY", "BOTH"):
+                    continue
+                if bias.sentiment == "BEARISH" and kb_strat.direction not in ("SELL", "BOTH"):
+                    continue
 
-            pref_dir = "BUY" if bias.sentiment == "BULLISH" else "SELL"
+            pref_dir: str | None = None if is_self_dir_smc else ("BUY" if bias.sentiment == "BULLISH" else "SELL")
             hit = evaluate_kb_strategy_latest_bar(
                 kb_strat,
                 df,
@@ -286,6 +416,14 @@ class IntradayStrategy:
                 source_timeframe=source_timeframe,
             )
             if hit is None:
+                continue
+
+            if is_self_dir_smc:
+                ok_reg, reg_reason = _smc_allowed_by_regime(hit["direction"], market_regime)
+            else:
+                ok_reg, reg_reason = _momentum_allowed_by_regime(hit["direction"], market_regime)
+            if not ok_reg:
+                logger.info("Skipped KB rule %s for %s: %s", kb_strat.strategy_id, sym, reg_reason)
                 continue
 
             setup_tag = f"KB_{kb_strat.strategy_id.upper()[:28]}"
@@ -352,6 +490,7 @@ class IntradayStrategy:
         symbol: str,
         candles_5m: pd.DataFrame,
         watchlist_item: WatchlistItem | None = None,
+        market_regime: MarketRegime | None = None,
     ) -> StrategyEvaluation:
         """Evaluate completed 5m candles for a single NSE equity symbol."""
         sym = symbol.strip().upper().removesuffix("-EQ")
@@ -365,15 +504,8 @@ class IntradayStrategy:
 
         has_bullish_bias = bias.sentiment == self.settings.required_premarket_sentiment
         has_bearish_bias = bias.sentiment == "BEARISH"
-        if not (has_bullish_bias or has_bearish_bias):
-            return StrategyEvaluation(
-                symbol=sym,
-                triggered=False,
-                reason=f"Pre-market bias is {bias.sentiment} (requires BULLISH or BEARISH).",
-                has_bullish_bias=False,
-            )
-
-        direction = "BUY" if has_bullish_bias else "SELL"
+        is_neutral_bias = not (has_bullish_bias or has_bearish_bias)
+        direction = "BUY" if has_bullish_bias else ("SELL" if has_bearish_bias else "BUY")
 
         df = normalize_candles_df(candles_5m)
         min_required = self.settings.volume_lookback + 1
@@ -393,6 +525,37 @@ class IntradayStrategy:
         min_px = self.settings.min_stock_price
         max_px = self.settings.max_stock_price
         price_ok = not ((min_px > 0 and latest_close < min_px) or (max_px > 0 and latest_close > max_px))
+
+        if is_neutral_bias:
+            if price_ok and (self.settings.market_open <= latest_time < self.settings.signal_cutoff) and not session_df.empty:
+                n_vwap = float(compute_session_vwap(session_df).iloc[-1])
+                n_atr = float(compute_atr(df, period=self.settings.atr_period).iloc[-1])
+                n_ema = float(compute_ema(df["close"], period=self.settings.ema_period).iloc[-1])
+                n_avg_vol = float(df["volume"].iloc[-(self.settings.volume_lookback + 1) : -1].mean())
+                n_vol = float(df.iloc[-1]["volume"])
+                if not np.isnan(n_vwap) and not np.isnan(n_atr) and n_atr > 0 and n_avg_vol > 0:
+                    kb_neutral = self._evaluate_verified_kb(
+                        sym=sym,
+                        df=df,
+                        bias=bias,
+                        orb_high=float(session_df["high"].max()),
+                        orb_low=float(session_df["low"].min()),
+                        latest_vwap=n_vwap,
+                        latest_volume=n_vol,
+                        avg_vol_20=n_avg_vol,
+                        volume_ratio=n_vol / n_avg_vol,
+                        latest_atr=n_atr,
+                        latest_ema=n_ema,
+                        market_regime=market_regime,
+                    )
+                    if kb_neutral is not None:
+                        return kb_neutral
+            return StrategyEvaluation(
+                symbol=sym,
+                triggered=False,
+                reason=f"Pre-market bias is {bias.sentiment} (requires BULLISH or BEARISH).",
+                has_bullish_bias=False,
+            )
 
         in_market_window = self.settings.orb_end <= latest_time < self.settings.signal_cutoff
         if not in_market_window:
@@ -415,6 +578,7 @@ class IntradayStrategy:
                         volume_ratio=early_vol / early_avg_vol,
                         latest_atr=early_atr,
                         latest_ema=early_ema,
+                        market_regime=market_regime,
                     )
                     if kb_early is not None:
                         return kb_early
@@ -498,23 +662,17 @@ class IntradayStrategy:
             vwap_aligned = latest_close < latest_vwap
 
         setup_type: str | None = None
+        orb_regime_block: str = ""
         if orb_break and vwap_aligned and volume_confirmed:
-            setup_type = "ORB_BREAKOUT" if direction == "BUY" else "ORB_BREAKDOWN"
-        elif self.settings.strategy_mode == "balanced":
-            balanced_vol_ok = volume_ratio > self.settings.balanced_volume_multiplier
-            if direction == "BUY":
-                prev_extreme = float(df.iloc[-2]["high"])
-                ema_aligned = not np.isnan(latest_ema) and latest_close > latest_ema
-                broke_prev = latest_close > prev_extreme
+            ok_reg, reg_reason = _momentum_allowed_by_regime(direction, market_regime)
+            if ok_reg:
+                setup_type = "ORB_BREAKOUT" if direction == "BUY" else "ORB_BREAKDOWN"
             else:
-                prev_extreme = float(df.iloc[-2]["low"])
-                ema_aligned = not np.isnan(latest_ema) and latest_close < latest_ema
-                broke_prev = latest_close < prev_extreme
-
-            if vwap_aligned and ema_aligned and broke_prev and balanced_vol_ok:
-                setup_type = "VWAP_TREND"
+                orb_regime_block = reg_reason
+                logger.info("ORB signal filtered for %s: %s", sym, reg_reason)
 
         if setup_type is None:
+            # Prefer verified KB/SMC/RVOL strategies before loose VWAP_TREND fallback in balanced mode.
             kb_eval = self._evaluate_verified_kb(
                 sym=sym,
                 df=df,
@@ -527,10 +685,38 @@ class IntradayStrategy:
                 volume_ratio=volume_ratio,
                 latest_atr=latest_atr,
                 latest_ema=latest_ema,
+                market_regime=market_regime,
             )
             if kb_eval is not None:
                 return kb_eval
 
+            if self.settings.strategy_mode == "balanced":
+                ok_reg, reg_reason = _momentum_allowed_by_regime(direction, market_regime)
+                if not ok_reg:
+                    return StrategyEvaluation(
+                        symbol=sym,
+                        triggered=False,
+                        reason=reg_reason,
+                        has_bullish_bias=has_bullish_bias,
+                        in_market_window=True,
+                        orb_breakout=orb_break,
+                        above_vwap=vwap_aligned,
+                        volume_confirmed=volume_confirmed,
+                    )
+                balanced_vol_ok = volume_ratio > self.settings.balanced_volume_multiplier
+                if direction == "BUY":
+                    prev_extreme = float(df.iloc[-2]["high"])
+                    ema_aligned = not np.isnan(latest_ema) and latest_close > latest_ema
+                    broke_prev = latest_close > prev_extreme
+                else:
+                    prev_extreme = float(df.iloc[-2]["low"])
+                    ema_aligned = not np.isnan(latest_ema) and latest_close < latest_ema
+                    broke_prev = latest_close < prev_extreme
+
+                if vwap_aligned and ema_aligned and broke_prev and balanced_vol_ok:
+                    setup_type = "VWAP_TREND"
+
+        if setup_type is None:
             failed = []
             if not orb_break:
                 op_txt = f"<= ORB high {orb_high:.2f}" if direction == "BUY" else f">= ORB low {orb_low:.2f}"
@@ -540,6 +726,8 @@ class IntradayStrategy:
                 failed.append(f"close {latest_close:.2f} {op_txt} VWAP {latest_vwap:.2f}")
             if not volume_confirmed:
                 failed.append(f"vol {volume_ratio:.2f}x <= {self.settings.volume_spike_multiplier:.2f}x")
+            if orb_regime_block:
+                failed.append(orb_regime_block)
             return StrategyEvaluation(
                 symbol=sym,
                 triggered=False,
@@ -550,6 +738,20 @@ class IntradayStrategy:
                 above_vwap=vwap_aligned,
                 volume_confirmed=volume_confirmed,
             )
+
+        sug_sl: float | None = None
+        sug_tgt: float | None = None
+        if setup_type == "VWAP_TREND":
+            # Prevent tight midday 1.5*ATR micro-stops (e.g. 0.16%-0.35%) from noise stop-outs.
+            min_risk = max(latest_atr * self.settings.atr_sl_multiplier, latest_close * 0.0055)
+            tick = self.settings.tick_size
+            sign = 1.0 if direction == "BUY" else -1.0
+            entry_r = round(round(latest_close / tick) * tick, 2)
+            sug_sl = round(round((entry_r - sign * min_risk) / tick) * tick, 2)
+            sug_tgt = round(round((entry_r + sign * self.settings.risk_reward_ratio * abs(entry_r - sug_sl)) / tick) * tick, 2)
+            if sug_tgt <= 0 or sug_sl <= 0:
+                sug_sl = None
+                sug_tgt = None
 
         signal = StrategySignal(
             symbol=sym,
@@ -568,6 +770,8 @@ class IntradayStrategy:
             premarket_score=bias.score,
             catalyst=bias.catalyst,
             setup_type=setup_type,
+            suggested_stop_loss=sug_sl,
+            suggested_target_price=sug_tgt,
         )
         return StrategyEvaluation(
             symbol=sym,

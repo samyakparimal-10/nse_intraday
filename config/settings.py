@@ -20,6 +20,13 @@ SIGNAL_CUTOFF_TIME = time(15, 15)  # Stop generating new intraday signals at 15:
 MARKET_CLOSE_TIME = time(15, 30)
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 @dataclass(frozen=True)
 class Settings:
     """Runtime settings for NSE Intraday AI Helper."""
@@ -46,7 +53,7 @@ class Settings:
     ema_period: int = 20
     required_premarket_sentiment: str = "BULLISH"
 
-    # Risk parameters (1.5x ATR Stop-Loss, 1:2 Risk-Reward)
+    # Risk & Portfolio Guardrail parameters (1.5x ATR Stop-Loss, 1:2 Risk-Reward)
     atr_sl_multiplier: float = 1.5
     risk_reward_ratio: float = 2.0
     tick_size: float = 0.05
@@ -56,6 +63,15 @@ class Settings:
     max_stock_price: float = 0.0
     max_capital_per_trade: float = 2000.0
     intraday_leverage: float = 5.0
+    risk_per_trade_inr: float = 0.0
+    max_trades_per_day: int = 0
+    max_open_trades: int = 0
+    daily_max_loss_r: float = 0.0
+    max_sector_positions: int = 0
+    nifty_regime_filter: bool = False
+    liquid_universe_only: bool = False
+    enable_breakeven_lock: bool = False
+    live_cost_pct: float = 0.0
 
     # Market hours (IST)
     market_open: time = MARKET_OPEN_TIME
@@ -82,4 +98,13 @@ class Settings:
             max_stock_price=float(os.getenv("MAX_STOCK_PRICE", "2000")),
             max_capital_per_trade=float(os.getenv("MAX_CAPITAL_PER_TRADE", "2000")),
             intraday_leverage=float(os.getenv("INTRADAY_LEVERAGE", "5")),
+            risk_per_trade_inr=float(os.getenv("RISK_PER_TRADE_INR", "150")),
+            max_trades_per_day=int(os.getenv("MAX_TRADES_PER_DAY", "4")),
+            max_open_trades=int(os.getenv("MAX_OPEN_TRADES", "2")),
+            daily_max_loss_r=float(os.getenv("DAILY_MAX_LOSS_R", "2.0")),
+            max_sector_positions=int(os.getenv("MAX_SECTOR_POSITIONS", "2")),
+            nifty_regime_filter=_env_bool("NIFTY_REGIME_FILTER", True),
+            liquid_universe_only=_env_bool("LIQUID_UNIVERSE_ONLY", True),
+            enable_breakeven_lock=_env_bool("ENABLE_BREAKEVEN_LOCK", True),
+            live_cost_pct=float(os.getenv("LIVE_COST_PCT", "0.0007")),
         )

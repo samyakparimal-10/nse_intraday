@@ -408,6 +408,29 @@ def resolve_nse_equity_tokens(
     return resolved
 
 
+def resolve_nifty50_token(api: NorenApi) -> dict[str, str] | None:
+    """Resolve NIFTY 50 NSE index token for live intraday regime filtering."""
+    try:
+        resp = api.searchscrip(exchange="NSE", searchtext="Nifty 50")
+    except Exception as exc:
+        logger.warning("NIFTY 50 token lookup failed: %s", exc)
+        return None
+    values = (resp or {}).get("values") or []
+    for item in values:
+        if item.get("exch") != "NSE":
+            continue
+        tsym_up = str(item.get("tsym", "")).strip().upper()
+        tok = str(item.get("token", "")).strip()
+        if tsym_up in ("NIFTY 50", "NIFTY50", "NIFTY") or tok == "26000":
+            return {
+                "exchange": "NSE",
+                "token": tok,
+                "symbol": "NIFTY50",
+                "tsym": str(item.get("tsym", "Nifty 50")),
+            }
+    return None
+
+
 def _main() -> None:
     import argparse
 

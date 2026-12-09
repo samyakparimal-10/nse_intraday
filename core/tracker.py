@@ -17,7 +17,7 @@ from typing import Any
 
 from config.settings import IST, Settings
 from core.db import SignalDatabase, resolve_database_url
-from core.risk_manager import TradePlan
+from core.risk_manager import TradePlan, compute_position_sizing, round_to_tick
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +92,7 @@ class SignalTracker:
         self.simulated_risk_per_trade = simulated_risk_per_trade
         self._lock = threading.RLock()
         self._last_prices: dict[str, float] = {}
+        self._trail_updates: list[tuple[TrackedSignal, str]] = []
         self._db = SignalDatabase(db_path=self.db_path, database_url=self.database_url)
         self._init_db()
 
@@ -128,16 +129,27 @@ class SignalTracker:
         )
 
     def _compute_simulated_qty(self, entry_price: float, risk_per_share: float) -> int:
-        """Compute quantity using 5x intraday leverage on capital (or explicit test risk override)."""
+        """Compute quantity using constant rupee risk capped by 5x intraday margin."""
         if self.simulated_risk_per_trade is not None:
             if self.simulated_risk_per_trade <= 0 or risk_per_share <= 0:
                 return 1
             return max(1, int(self.simulated_risk_per_trade // risk_per_share))
 
-        buying_power = self.settings.max_capital_per_trade * self.settings.intraday_leverage
-        if buying_power <= 0 or entry_price <= 0:
-            return 1
-        return max(1, int(buying_power // entry_price))
+        sizing = compute_position_sizing(
+            entry_price=entry_price,
+            risk_per_share=risk_per_share,
+            max_capital_per_trade=self.settings.max_capital_per_trade,
+            intraday_leverage=self.settings.intraday_leverage,
+            risk_per_trade_inr=self.settings.risk_per_trade_inr,
+        )
+        return max(1, sizing.qty)
+
+    def drain_trail_updates(self) -> list[tuple[TrackedSignal, str]]:
+        """Pop queued breakeven / trailing stop notifications produced by on_candle()."""
+        with self._lock:
+            out = list(self._trail_updates)
+            self._trail_updates.clear()
+            return out
 
     def log_signal(self, plan: TradePlan) -> TrackedSignal | None:
         """Persist a new TradePlan as OPEN. Returns None if duplicate for (symbol, date_ist)."""
@@ -197,7 +209,10 @@ class SignalTracker:
         exit_time_ist: datetime,
     ) -> TrackedSignal:
         sign = 1.0 if sig.direction == "BUY" else -1.0
-        pnl_per_share = round(sign * (exit_price - sig.entry_price), 2)
+        gross_pnl_per_share = sign * (exit_price - sig.entry_price)
+        avg_px = (sig.entry_price + exit_price) * 0.5
+        cost_per_share = avg_px * max(0.0, float(self.settings.live_cost_pct))
+        pnl_per_share = round(gross_pnl_per_share - cost_per_share, 2)
         r_multiple = round(pnl_per_share / sig.risk_per_share, 2) if sig.risk_per_share > 0 else 0.0
         sim_pnl = round(pnl_per_share * sig.simulated_qty, 2)
         exit_ts_str = _ensure_ist(exit_time_ist).isoformat(timespec="seconds")
@@ -265,6 +280,32 @@ class SignalTracker:
                     transitions.append(
                         self._close_signal(sig, STATUS_TARGET_HIT, sig.target_price, ts_ist)
                     )
+                elif self.settings.enable_breakeven_lock and sig.risk_per_share > 0:
+                    tick = self.settings.tick_size
+                    sign = 1.0 if sig.direction == "BUY" else -1.0
+                    mfe_r = (
+                        (high - sig.entry_price) / sig.risk_per_share
+                        if sig.direction == "BUY"
+                        else (sig.entry_price - low) / sig.risk_per_share
+                    )
+                    candidate_sl: float | None = None
+                    stage_label = ""
+                    if mfe_r >= 1.5:
+                        candidate_sl = round_to_tick(sig.entry_price + sign * 0.75 * sig.risk_per_share, tick)
+                        stage_label = "+0.75R Trail Lock"
+                    elif mfe_r >= 1.0:
+                        fee_buf = sig.entry_price * max(0.0, float(self.settings.live_cost_pct))
+                        candidate_sl = round_to_tick(sig.entry_price + sign * fee_buf, tick)
+                        stage_label = "Breakeven Lock (0R)"
+
+                    if candidate_sl is not None and candidate_sl > 0:
+                        tightened = (
+                            (sig.direction == "BUY" and candidate_sl > sig.stop_loss)
+                            or (sig.direction == "SELL" and candidate_sl < sig.stop_loss)
+                        )
+                        if tightened:
+                            updated_row = self._db.update_signal_stop_loss(sig.id, candidate_sl)
+                            self._trail_updates.append((self._row_to_signal(updated_row), stage_label))
 
         return transitions
 

@@ -1,0 +1,290 @@
+"""Tests for pro-desk risk sizing, portfolio guardrails, liquid universe, NIFTY regime, breakeven lock, and walk-forward gates."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pandas as pd
+
+from config.settings import IST, Settings
+from core.backtester import SimulatedTrade
+from core.notifier import format_outcome_alert, format_trade_card
+from core.premarket_ai import StockMention, rank_watchlist
+from core.risk_manager import RiskManager, compute_position_sizing
+from core.shoonya_auth import resolve_nifty50_token
+from core.shoonya_feed import Candle
+from core.silent_tester import (
+    DEFAULT_KB_MD_PATH,
+    backtest_kb_strategy,
+    evaluate_walk_forward_and_stress,
+    load_kb_strategies,
+)
+from core.strategy import (
+    IntradayStrategy,
+    StrategySignal,
+    WatchlistItem,
+    evaluate_nifty_regime,
+)
+from core.tracker import STATUS_SL_HIT, SignalTracker
+from core.universe import get_symbol_sector, is_liquid_nse_symbol
+from main import TradingBotOrchestrator
+
+
+def _make_signal(
+    symbol: str,
+    direction: str = "BUY",
+    entry: float = 1000.0,
+    atr: float = 10.0,
+    minute_offset: int = 0,
+    setup_type: str = "ORB_BREAKOUT",
+    sl: float | None = None,
+    tgt: float | None = None,
+) -> StrategySignal:
+    ts = datetime(2026, 12, 9, 9, 35, tzinfo=IST) + timedelta(minutes=minute_offset)
+    return StrategySignal(
+        symbol=symbol,
+        direction=direction,
+        timestamp=ts,
+        entry_price=entry,
+        orb_high=entry - 2.0,
+        orb_low=entry - 10.0,
+        vwap=entry - 3.0,
+        volume=30000.0,
+        avg_volume_20=10000.0,
+        volume_ratio=3.0,
+        atr=atr,
+        ema_20=entry - 4.0,
+        premarket_sentiment="BULLISH" if direction == "BUY" else "BEARISH",
+        premarket_score=0.90,
+        catalyst="Strong institutional flow",
+        setup_type=setup_type,
+        suggested_stop_loss=sl,
+        suggested_target_price=tgt,
+    )
+
+
+def test_constant_risk_sizing_capped_by_margin_and_card_format() -> None:
+    # Wide SL (risk=50/share) on ₹500 stock: risk budget ₹150 allows 3 shares, margin allows 20 -> picks 3
+    s_wide = compute_position_sizing(500.0, 50.0, max_capital_per_trade=2000.0, intraday_leverage=5.0, risk_per_trade_inr=150.0)
+    assert s_wide.qty == 3
+    assert s_wide.risk_inr == 150.0
+    assert s_wide.margin_used == 300.0
+
+    # Tight SL (risk=5/share) on ₹2000 stock: risk budget allows 30 shares, margin ₹10k allows 5 -> capped at 5
+    s_tight = compute_position_sizing(2000.0, 5.0, max_capital_per_trade=2000.0, intraday_leverage=5.0, risk_per_trade_inr=150.0)
+    assert s_tight.qty == 5
+    assert s_tight.margin_used == 2000.0
+    assert s_tight.risk_inr == 25.0
+
+    # Too expensive stock (> buying power ₹10,000) rejected cleanly
+    s_too_px = compute_position_sizing(12000.0, 50.0, max_capital_per_trade=2000.0, intraday_leverage=5.0, risk_per_trade_inr=150.0)
+    assert s_too_px.qty == 0
+    assert "buying power" in s_too_px.rejected_reason
+
+    # 1-share risk > 1.5x budget (₹250 > ₹225) rejected cleanly
+    s_too_risky = compute_position_sizing(3000.0, 250.0, max_capital_per_trade=2000.0, intraday_leverage=5.0, risk_per_trade_inr=150.0)
+    assert s_too_risky.qty == 0
+    assert "exceeds 1.5x risk budget" in s_too_risky.rejected_reason
+
+
+def test_portfolio_guardrails_kill_switch_open_cap_and_sector_cap(tmp_path: Path) -> None:
+    db_path = tmp_path / "signals.db"
+    dedup_path = tmp_path / "dedup.json"
+    settings = Settings(
+        signals_db_path=db_path,
+        dedup_cache_path=dedup_path,
+        risk_per_trade_inr=150.0,
+        max_trades_per_day=4,
+        max_open_trades=2,
+        daily_max_loss_r=2.0,
+        max_sector_positions=1,
+    )
+    rm = RiskManager(settings=settings, dedup_cache_path=dedup_path, signals_db_path=db_path)
+    tracker = SignalTracker(db_path=db_path, settings=settings)
+
+    # 1. Open HDFCBANK BUY (BANKING_FINANCE)
+    p1 = rm.evaluate_and_register(_make_signal("HDFCBANK", entry=1600.0, sl=1590.0, tgt=1620.0))
+    assert p1 is not None
+    assert p1.sector == "BANKING_FINANCE"
+    assert tracker.log_signal(p1) is not None
+
+    # 2. Second BANKING_FINANCE BUY (ICICIBANK) blocked by max_sector_positions=1
+    p_sec_blocked = rm.evaluate_and_register(_make_signal("ICICIBANK", entry=1200.0, sl=1190.0, tgt=1220.0, minute_offset=5))
+    assert p_sec_blocked is None
+    assert "Sector correlation cap" in rm.last_block_reason
+    # ICICIBANK was NOT added to dedup since it was blocked by portfolio cap
+    assert rm.is_duplicate("ICICIBANK", "2026-12-09") is False
+
+    # 3. Different sector (INFY - IT) opens cleanly -> now 2 open trades
+    p2 = rm.evaluate_and_register(_make_signal("INFY", entry=1800.0, sl=1790.0, tgt=1820.0, minute_offset=10))
+    assert p2 is not None
+    assert tracker.log_signal(p2) is not None
+
+    # 4. Third concurrent position (RELIANCE) blocked by max_open_trades=2
+    p_open_blocked = rm.evaluate_and_register(_make_signal("RELIANCE", entry=1400.0, sl=1390.0, tgt=1420.0, minute_offset=15))
+    assert p_open_blocked is None
+    assert "Max concurrent open trades" in rm.last_block_reason
+
+    # 5. Stop out both HDFCBANK and INFY (-1R each => -2.0R total) -> Daily kill-switch halts RELIANCE!
+    ts_close = datetime(2026, 12, 9, 10, 0, tzinfo=IST)
+    tracker.on_candle("HDFCBANK", high=1602.0, low=1588.0, close=1589.0, timestamp=ts_close)
+    tracker.on_candle("INFY", high=1802.0, low=1788.0, close=1789.0, timestamp=ts_close)
+
+    p_killed = rm.evaluate_and_register(_make_signal("RELIANCE", entry=1400.0, sl=1390.0, tgt=1420.0, minute_offset=35))
+    assert p_killed is None
+    assert "Daily loss limit reached" in rm.last_block_reason
+
+
+def test_liquid_universe_filter_and_nifty_regime_gate(tmp_path: Path) -> None:
+    assert is_liquid_nse_symbol("RELIANCE") is True
+    assert is_liquid_nse_symbol("DATAPATTNS") is True
+    assert is_liquid_nse_symbol("PCJEWELLER") is False
+    assert get_symbol_sector("TCS") == "IT"
+
+    mentions = [
+        StockMention("PCJEWELLER", "BULLISH", 0.99, "Penny hype", ["ET"]),
+        StockMention("TIPSFILMS", "BULLISH", 0.98, "Small cap", ["ET"]),
+        StockMention("INFY", "BULLISH", 0.88, "Large deal win", ["ET"]),
+        StockMention("BEL", "BULLISH", 0.85, "Defence order", ["ET"]),
+    ]
+    filtered = rank_watchlist(mentions, top_n=10, liquid_only=True)
+    assert [x.symbol for x in filtered] == ["INFY", "BEL"]
+
+    # Mock Shoonya NIFTY 50 token resolution
+    fake_api = MagicMock()
+    fake_api.searchscrip.return_value = {
+        "values": [{"exch": "NSE", "token": "26000", "tsym": "Nifty 50"}]
+    }
+    n_meta = resolve_nifty50_token(fake_api)
+    assert n_meta is not None and n_meta["token"] == "26000" and n_meta["symbol"] == "NIFTY50"
+
+    # Build bearish NIFTY 50 5m session (>0.12% below session TWAP/VWAP & < EMA20)
+    t0 = datetime(2026, 12, 9, 9, 15, tzinfo=IST)
+    nifty_rows = []
+    for i in range(25):
+        px = 24600.0 - i * 8.0
+        nifty_rows.append(
+            {
+                "timestamp": t0 + timedelta(minutes=5 * i),
+                "open": px + 5.0,
+                "high": px + 8.0,
+                "low": px - 5.0,
+                "close": px,
+                "volume": 0.0,  # verify index 0-volume TWAP fallback
+            }
+        )
+    regime_bear = evaluate_nifty_regime(pd.DataFrame(nifty_rows).set_index("timestamp"))
+    assert regime_bear is not None
+    assert regime_bear.bias == "BEARISH"
+
+    # Bullish ORB breakout on RELIANCE gets blocked under BEARISH NIFTY regime
+    empty_kb = tmp_path / "empty.md"
+    empty_kb.write_text("", encoding="utf-8")
+    strat = IntradayStrategy(
+        settings=Settings(knowledge_base_path=empty_kb, max_stock_price=5000.0, nifty_regime_filter=True),
+        watchlist={"RELIANCE": WatchlistItem("RELIANCE", "BULLISH", 0.9, 0.9, "News")},
+    )
+    stock_rows = []
+    for i in range(20):
+        stock_rows.append({"timestamp": datetime(2026, 12, 8, 13, 30, tzinfo=IST) + timedelta(minutes=5 * i), "open": 1390.0, "high": 1395.0, "low": 1388.0, "close": 1392.0, "volume": 10000.0})
+    for i in range(3):
+        stock_rows.append({"timestamp": t0 + timedelta(minutes=5 * i), "open": 1400.0, "high": 1408.0, "low": 1398.0, "close": 1404.0, "volume": 10000.0})
+    stock_rows.append({"timestamp": datetime(2026, 12, 9, 9, 30, tzinfo=IST), "open": 1406.0, "high": 1420.0, "low": 1405.0, "close": 1418.0, "volume": 30000.0})
+    df_rel = pd.DataFrame(stock_rows).set_index("timestamp")
+
+    ev_blocked = strat.evaluate_symbol("RELIANCE", df_rel, market_regime=regime_bear)
+    assert ev_blocked.triggered is False
+    assert "NIFTY BEARISH" in ev_blocked.reason
+
+    # Without bearish regime, same candle triggers ORB_BREAKOUT
+    ev_open = strat.evaluate_symbol("RELIANCE", df_rel, market_regime=None)
+    assert ev_open.triggered is True
+    assert ev_open.signal is not None and ev_open.signal.setup_type == "ORB_BREAKOUT"
+
+
+def test_net_cost_pnl_breakeven_lock_and_trail_execution(tmp_path: Path) -> None:
+    settings = Settings(
+        watchlist_path=tmp_path / "wl.json",
+        signals_db_path=tmp_path / "signals.db",
+        dedup_cache_path=tmp_path / "dedup.json",
+        max_capital_per_trade=2000.0,
+        intraday_leverage=5.0,
+        risk_per_trade_inr=150.0,
+        enable_breakeven_lock=True,
+        live_cost_pct=0.0007,
+    )
+    notifier = MagicMock()
+    bot = TradingBotOrchestrator(settings=settings, headless=True, notifier=notifier)
+
+    rm = bot.risk_manager
+    plan = rm.evaluate_and_register(_make_signal("INFY", entry=1000.0, sl=990.0, tgt=1020.0))
+    assert plan is not None
+    # Constant risk: ₹150 / ₹10 = 15 shares, but ₹10,000 buying power / ₹1000 = 10 shares -> 10 shares
+    assert plan.suggested_qty == 10
+    card = format_trade_card(plan, max_capital=2000.0, leverage=5.0, risk_per_trade=150.0)
+    assert "Max Risk ₹150" in card
+
+    sig = bot.tracker.log_signal(plan)
+    assert sig is not None
+
+    # Price hits +1.1R (1011.0) -> triggers Breakeven Lock (~1000.70) & sends Telegram trail alert
+    ts1 = plan.timestamp + timedelta(minutes=1)
+    bot.handle_closed_candle(Candle("NSE|1", "NSE", "1", "INFY", "1m", ts1, 1002.0, 1011.5, 1001.0, 1010.0, 500.0, 5))
+    notifier.send_trail_alert.assert_called_once()
+    trail_sig_1, label_1 = notifier.send_trail_alert.call_args.args
+    assert "Breakeven Lock" in label_1
+    assert trail_sig_1.stop_loss >= 1000.0
+
+    # Price reaches +1.6R (1016.0) -> trails SL to +0.75R (1007.50)
+    ts2 = plan.timestamp + timedelta(minutes=2)
+    bot.handle_closed_candle(Candle("NSE|1", "NSE", "1", "INFY", "1m", ts2, 1010.0, 1016.0, 1009.0, 1015.0, 500.0, 5))
+    assert notifier.send_trail_alert.call_count == 2
+    trail_sig_2, label_2 = notifier.send_trail_alert.call_args.args
+    assert "+0.75R Trail Lock" in label_2
+    assert trail_sig_2.stop_loss == 1007.5
+
+    # Price pulls back to 1007.0 -> exits at locked +0.75R SL net of 0.07% costs
+    ts3 = plan.timestamp + timedelta(minutes=3)
+    bot.handle_closed_candle(Candle("NSE|1", "NSE", "1", "INFY", "1m", ts3, 1014.0, 1014.0, 1007.0, 1008.0, 500.0, 5))
+    closed = bot.tracker.get_signals_for_date("2026-12-09")[0]
+    assert closed.status == STATUS_SL_HIT
+    assert closed.exit_price == 1007.5
+    assert closed.pnl_per_share == 6.80  # 7.50 gross - 0.70 cost (1003.75 * 0.0007)
+    assert closed.simulated_pnl == 68.0
+    assert "Trail Protected" in format_outcome_alert(closed)
+
+
+def test_walk_forward_and_2x_slippage_stress_gate() -> None:
+    trades: list[SimulatedTrade] = []
+    # First 70% strong (+2% wins), final 30% OOS failing (-1% losses)
+    for i in range(21):
+        trades.append(
+            SimulatedTrade("INFY", "BUY", f"2026-11-{i+1:02d}", "09:35", "10:00", 1000.0, 990.0, 1020.0, 1020.0, "TARGET_HIT", 20.0, 0.8, 19.2, 1.92, 2.0)
+        )
+    for i in range(9):
+        trades.append(
+            SimulatedTrade("INFY", "BUY", f"2026-12-{i+1:02d}", "09:35", "10:00", 1000.0, 990.0, 1020.0, 990.0, "SL_HIT", -10.0, 0.8, -10.8, -1.08, -1.0)
+        )
+
+    is_pf, oos_pf, oos_wr, stress_pf = evaluate_walk_forward_and_stress(trades)
+    assert is_pf == 99.99
+    assert oos_pf == 0.0
+    assert oos_wr == 0.0
+    assert stress_pf > 1.0
+
+    # Fragile micro-scalp passes 1x cost (+0.10 gross - 0.08 cost = +0.02), fails 2x stress (-0.06)
+    thin_trades = [
+        SimulatedTrade("TCS", "BUY", f"2026-12-{i+1:02d}", "09:35", "10:00", 100.0, 99.0, 102.0, 100.1, "EXPIRED_EOD", 0.10, 0.08, 0.02, 0.02, 0.02)
+        for i in range(15)
+    ]
+    _, _, _, thin_stress_pf = evaluate_walk_forward_and_stress(thin_trades)
+    assert thin_stress_pf == 0.0
+
+    # Existing verified KB parses cleanly with walk-forward helper defaults
+    if DEFAULT_KB_MD_PATH.exists():
+        kb = load_kb_strategies(DEFAULT_KB_MD_PATH, status_filter="VERIFIED")
+        assert len(kb) >= 4
+        res_empty = backtest_kb_strategy(kb[0], {}, require_walk_forward=True, require_stress_pass=True)
+        assert res_empty.new_status == "NEEDS_TUNING"
