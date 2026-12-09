@@ -208,6 +208,42 @@ class IntradayStrategy:
             self._kb_mtime_ns = mtime_ns
         return self._verified_kb_strategies
 
+    def has_verified_1m_strategies(self) -> bool:
+        """Return True if any VERIFIED KB strategy explicitly executes on 1m bars."""
+        return any(getattr(s, "timeframe", "5m") == "1m" for s in self._get_verified_kb_strategies())
+
+    def evaluate_1m_symbol(self, symbol: str, candles_1m: pd.DataFrame) -> StrategyEvaluation | None:
+        """Evaluate VERIFIED 1m KB strategies on completed 1-minute WebSocket bars."""
+        if not self.has_verified_1m_strategies():
+            return None
+        sym = symbol.strip().upper().removesuffix("-EQ")
+        bias = self._watchlist.get(sym)
+        if bias is None or bias.sentiment not in ("BULLISH", "BEARISH"):
+            return None
+        df = normalize_candles_df(candles_1m)
+        if len(df) < 20:
+            return None
+        latest_close = float(df.iloc[-1]["close"])
+        latest_vol = float(df.iloc[-1]["volume"])
+        avg_vol = float(df["volume"].iloc[-21:-1].mean())
+        vol_ratio = latest_vol / avg_vol if avg_vol > 0 else 0.0
+        latest_atr = float(compute_atr(df, period=self.settings.atr_period).iloc[-1])
+        latest_ema = float(df["close"].ewm(span=self.settings.ema_period, adjust=False).mean().iloc[-1])
+        return self._evaluate_verified_kb(
+            sym=sym,
+            df=df,
+            bias=bias,
+            orb_high=latest_close,
+            orb_low=latest_close,
+            latest_vwap=latest_close,
+            latest_volume=latest_vol,
+            avg_vol_20=avg_vol,
+            volume_ratio=vol_ratio,
+            latest_atr=0.0 if np.isnan(latest_atr) else latest_atr,
+            latest_ema=latest_close if np.isnan(latest_ema) else latest_ema,
+            source_timeframe="1m",
+        )
+
     def _evaluate_verified_kb(
         self,
         sym: str,
@@ -221,6 +257,7 @@ class IntradayStrategy:
         volume_ratio: float,
         latest_atr: float,
         latest_ema: float,
+        source_timeframe: str = "5m",
     ) -> StrategyEvaluation | None:
         verified_strats = self._get_verified_kb_strategies()
         if not verified_strats:
@@ -230,6 +267,11 @@ class IntradayStrategy:
 
         latest_ts = df.index[-1].to_pydatetime()
         for kb_strat in verified_strats:
+            strat_tf = getattr(kb_strat, "timeframe", "5m")
+            if source_timeframe == "1m" and strat_tf != "1m":
+                continue
+            if source_timeframe != "1m" and strat_tf == "1m":
+                continue
             if bias.sentiment == "BULLISH" and kb_strat.direction not in ("BUY", "BOTH"):
                 continue
             if bias.sentiment == "BEARISH" and kb_strat.direction not in ("SELL", "BOTH"):
@@ -241,16 +283,20 @@ class IntradayStrategy:
                 df,
                 tick_size=self.settings.tick_size,
                 preferred_direction=pref_dir,
+                source_timeframe=source_timeframe,
             )
             if hit is None:
                 continue
 
             setup_tag = f"KB_{kb_strat.strategy_id.upper()[:28]}"
-            prob_suffix = ""
+            extras: list[str] = []
             if "probability" in hit:
-                rvol_val = hit.get("rvol")
-                rvol_str = f" | RVOL: {float(rvol_val):.2f}x" if rvol_val is not None else ""
-                prob_suffix = f" [Win Prob: {float(hit['probability']):.1f}%{rvol_str}]"
+                extras.append(f"Win Prob: {float(hit['probability']):.1f}%")
+            if "smc_context" in hit:
+                extras.append(str(hit["smc_context"]))
+            if "rvol" in hit and hit["rvol"] is not None:
+                extras.append(f"RVOL: {float(hit['rvol']):.2f}x")
+            prob_suffix = f" [{' | '.join(extras)}]" if extras else ""
             signal = StrategySignal(
                 symbol=sym,
                 direction=hit["direction"],

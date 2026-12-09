@@ -239,26 +239,49 @@
   - Trades: 110 | Win Rate: 50.9% | Profit Factor: 1.53 | Max DD: 5.45%
 
 
-## Strategy 11: Volume-Shock (RVOL Screener) + ORB/VWAP Price Action Probability Model
-- **Source:** Custom NSE Institutional Relative Volume & Price Action Probability Scanner
-- **Status:** `TESTING`
+## Strategy 12: SMC PDH/PDL Liquidity Sweep + Displacement CHoCH & FVG/OB
+- **Source:** Smart Money Concepts (SMC) Mastery & ULTIMATE SMC Guide (Adapted for NSE Intraday)
+- **Status:** `VERIFIED`
 - **Market:** NSE Equities (Intraday)
-- **Timeframe:** 5m execution on 15m Opening Range + Time-of-Day RVOL Screener
+- **Timeframe:** 5m execution on 1D Major Liquidity Pools (`PDH` / `PDL`) + 3-Candle FVG & Order Block context
 - **Indicators & Parameters:**
-  - Time-of-Day Relative Volume: `RVOL_TOD >= 1.5` (cumulative intraday volume vs 10-day same-time average)
-  - 5m Bar Volume Expansion: `Vol_5m >= 1.2x SMA(Volume, 20)`
-  - Session `VWAP`, 15m Opening Range (`ORH`, `ORL`), Opening Gap alignment, `EMA(20)`, `Supertrend(10,3)`, Candle Body & Close-in-Range ratio
-  - Calibrated Win Probability Gate: `Probability >= 55%` (20%–90% calibrated score; >=70% denotes High Conviction)
+  - Major Daily Liquidity Pools: Previous Day High (`BSL = PDH`) & Previous Day Low (`SSL = PDL`)
+  - Institutional Volume Filter: `RVOL_TOD >= 1.3` (cumulative intraday volume vs 10-day same-time baseline)
+  - Structural Confirmation: `CHoCH` break of 4-bar internal swing (`max_sweep_age = 5` bars), `Session VWAP` alignment, plus automated `FVG` & `Order Block` zone detection (`core/smc.py`)
 - **Entry Rules (Long):**
-  1. **Screener Filter:** Stock passes `RVOL_TOD >= 1.5` and `Vol_5m >= 1.2x SMA(Volume, 20)`.
-  2. **Price Action Trigger:** Bullish 5m close breaks above `ORH` (`Close > ORH`, `Close > Open`) while holding `Close > VWAP`.
-  3. **Probability Gate:** Computed confluence `Probability >= 55%`.
+  1. **Sell-Side Liquidity Sweep (`SSL`):** Price wicks below `PDL` and closes back inside (`Low[s] < PDL <= Close[s]`).
+  2. **Displacement `CHoCH`:** Within `1–5` bars without breaking `Low[s]`, a bullish candle closes above the 4-bar pre-sweep high while `Close > VWAP` and `RVOL_TOD >= 1.3`.
 - **Entry Rules (Short):**
-  1. **Screener Filter:** Stock passes `RVOL_TOD >= 1.5` and `Vol_5m >= 1.2x SMA(Volume, 20)`.
-  2. **Price Action Trigger:** Bearish 5m close breaks below `ORL` (`Close < ORL`, `Close < Open`) while holding `Close < VWAP`.
-  3. **Probability Gate:** Computed confluence `Probability >= 55%`.
-- **Stop-Loss:** `0.8%` from entry (clears 5m opening noise wicks).
-- **Target / Exit:** `1.6%` from entry (`1:2` Risk-to-Reward); max 1 setup/day per stock; intraday square-off at `3:15 PM IST`.
-- **Time / Regime Filters:** `9:30 AM – 11:30 AM IST` morning institutional momentum window.
+  1. **Buy-Side Liquidity Sweep (`BSL`):** Price wicks above `PDH` and closes back inside (`High[s] > PDH >= Close[s]`).
+  2. **Displacement `CHoCH`:** Within `1–5` bars without breaking `High[s]`, a bearish candle closes below the 4-bar pre-sweep low while `Close < VWAP` and `RVOL_TOD >= 1.3`.
+- **Stop-Loss:** Sweep wick extreme `± 0.1 * ATR(14)` (`0.2%–1.0%` structural risk bound).
+- **Target / Exit:** `1:2` Risk-to-Reward (`opposing liquidity`); max 1 setup/day per stock; intraday square-off at `3:15 PM IST`.
+- **Time / Regime Filters:** `9:30 AM – 1:00 PM IST` NSE institutional morning/midday liquidity window.
 - **Backtest Result (NSE 5m, after 0.08% costs):**
-  - Trades: TBD | Win Rate: TBD | Profit Factor: TBD | Max DD: TBD
+  - Trades: 92 | Win Rate: 50.0% | Profit Factor: 1.35 | Max DD: 5.79%
+
+
+## Strategy 13: ICT External Liquidity (PDH/PDL + CDH/CDL) + 1H HTF Bias & MSS
+- **Source:** SMC + ICT + Price Action Master Guide & Liquidity Masterclass
+- **Status:** `VERIFIED`
+- **Market:** NSE Equities (Intraday)
+- **Timeframe:** 1H (HTF Institutional Bias) / 5m (Execution)
+- **Indicators & Parameters:**
+  - Higher-Timeframe Narrative: `1H Close vs EMA(10)` (strictly closed prior 1H candle bias)
+  - External Liquidity Pools: Previous Day High/Low (`PDH`/`PDL`) + Current Day High/Low (`CDH`/`CDL`)
+  - Market Structure Shift (`MSS`), `Session VWAP`, `RVOL_TOD >= 1.0`, plus ICT `Breaker Block`, `Displacement`, `OTE (0.618–0.786)`, & `FVG/OB` tools (`core/smc.py`)
+- **Entry Rules (Long):**
+  1. `1H` HTF Bias is Bullish (`Close_1H > EMA10_1H`).
+  2. Price sweeps Sell-Side Liquidity below `PDL` or `CDL` and closes back inside (`Low[s] < SSL <= Close[s]`).
+  3. Bullish `MSS` closes above the 4-bar pre-sweep high while `Close > VWAP` and `RVOL_TOD >= 1.0`.
+- **Entry Rules (Short):**
+  1. `1H` HTF Bias is Bearish (`Close_1H < EMA10_1H`).
+  2. Price sweeps Buy-Side Liquidity above `PDH` or `CDH` and closes back inside (`High[s] > BSL >= Close[s]`).
+  3. Bearish `MSS` closes below the 4-bar pre-sweep low while `Close < VWAP` and `RVOL_TOD >= 1.0`.
+- **Stop-Loss:** Sweep wick extreme `± 0.1 * ATR(14)` (`0.2%–1.2%` structural risk bound).
+- **Target / Exit:** `1:2` Risk-to-Reward (`opposing liquidity`); max 1 setup/day per stock; intraday square-off at `3:15 PM IST`.
+- **Time / Regime Filters:** `9:30 AM – 2:30 PM IST` NSE active liquidity window.
+- **Backtest Result (NSE 5m, after 0.08% costs):**
+  - Trades: 31 | Win Rate: 67.7% | Profit Factor: 4.37 | Max DD: 0.90%
+
+

@@ -51,6 +51,13 @@ from core.backtester import (
 from core.risk_manager import round_to_tick
 from core.shoonya_auth import ShoonyaAuthManager, ShoonyaConfig, resolve_nse_equity_tokens
 from core.shoonya_feed import parse_shoonya_tpseries
+from core.smc import (
+    compute_cdh_cdl_levels,
+    is_timeframe_bar_close,
+    normalize_timeframe_label,
+    resample_ohlcv,
+    summarize_smc_context,
+)
 from core.strategy import compute_atr, compute_session_vwap, normalize_candles_df
 
 logger = logging.getLogger(__name__)
@@ -160,6 +167,7 @@ class KBStrategy:
     dsl_dict: dict[str, Any] | None
     raw_section: str
     params: dict[str, Any] = field(default_factory=dict)
+    timeframe: str = "5m"
 
 
 @dataclass(frozen=True)
@@ -241,6 +249,10 @@ def _detect_rule_kind(title: str, section: str) -> tuple[str, dict[str, Any] | N
         return "bullish_flag", None
     if ("ema(5)" in lower_blob or "5 ema" in lower_blob) and ("ema(20)" in lower_blob or "20 ema" in lower_blob):
         return "ema_crossover", None
+    if ("external liquidity" in lower_blob or ("cdh" in lower_blob and "cdl" in lower_blob)) and ("1h" in lower_blob or "htf" in lower_blob):
+        return "ict_external_liquidity", None
+    if ("smart money" in lower_blob or "smc" in lower_blob) and ("choch" in lower_blob or "liquidity sweep" in lower_blob or "mss" in lower_blob):
+        return "smc_liquidity_sweep", None
     if "rvol" in lower_blob and ("probability" in lower_blob or "screener" in lower_blob or "volume-shock" in lower_blob):
         return "rvol_probability", None
     if "nr7" in lower_blob:
@@ -298,6 +310,8 @@ def _parse_section_to_strategy(title: str, section: str) -> KBStrategy:
         "orb_breakout",
         "nr7_prb",
         "rvol_probability",
+        "smc_liquidity_sweep",
+        "ict_external_liquidity",
     ):
         has_long = "entry rules (long)" in section.lower()
         has_short = "entry rules (short)" in section.lower() and "short):** none" not in section.lower()
@@ -325,6 +339,21 @@ def _parse_section_to_strategy(title: str, section: str) -> KBStrategy:
 
     params: dict[str, Any] = {}
     sec_clean = section.lower().replace("`", "")
+    tf_raw = _extract_field_value(section, "Timeframe").lower()
+    if dsl_dict and dsl_dict.get("timeframe"):
+        exec_tf = normalize_timeframe_label(str(dsl_dict["timeframe"]))
+    elif re.search(r"15\s*m\s*\(?execution", tf_raw):
+        exec_tf = "15m"
+    elif re.search(r"30\s*m\s*\(?execution", tf_raw):
+        exec_tf = "30m"
+    elif re.search(r"(?:1\s*h|60\s*m)\s*\(?execution", tf_raw):
+        exec_tf = "1h"
+    elif re.search(r"\b1\s*m\s*\(?execution", tf_raw):
+        exec_tf = "1m"
+    elif re.search(r"\b5\s*m\b", tf_raw) or not tf_raw:
+        exec_tf = "5m"
+    else:
+        exec_tf = normalize_timeframe_label(tf_raw)
     if rule_kind == "double_inverted_hammer":
         min_bearish = 1 if "at least 1" in sec_clean else 2
         m_drop = re.search(r"drop\s*>=?\s*(\d+(?:\.\d+)?)\s*\*\s*atr", sec_clean)
@@ -386,6 +415,30 @@ def _parse_section_to_strategy(title: str, section: str) -> KBStrategy:
             "target_pct": float(m_tg.group(1)) / 100.0 if m_tg else 0.016,
             "one_per_day": True,
         }
+    elif rule_kind == "smc_liquidity_sweep":
+        tgt_line = _extract_field_value(section, "Target / Exit").lower().replace("`", "")
+        m_rr = re.search(r"1\s*:\s*(\d+(?:\.\d+)?)", tgt_line)
+        m_rtod = re.search(r"rvol[_\s]*(?:tod)?\s*>=?\s*(\d+(?:\.\d+)?)", sec_clean)
+        params = {
+            "min_rvol_tod": float(m_rtod.group(1)) if m_rtod else 1.3,
+            "rr_ratio": float(m_rr.group(1)) if m_rr else 2.0,
+            "require_vwap": "vwap" in sec_clean,
+            "one_per_day": True,
+        }
+    elif rule_kind == "ict_external_liquidity":
+        tgt_line = _extract_field_value(section, "Target / Exit").lower().replace("`", "")
+        m_rr = re.search(r"1\s*:\s*(\d+(?:\.\d+)?)", tgt_line)
+        m_rtod = re.search(r"rvol[_\s]*(?:tod)?\s*>=?\s*(\d+(?:\.\d+)?)", sec_clean)
+        params = {
+            "min_rvol_tod": float(m_rtod.group(1)) if m_rtod else 1.0,
+            "rr_ratio": float(m_rr.group(1)) if m_rr else 2.0,
+            "require_vwap": "vwap" in sec_clean,
+            "include_cdhl": True,
+            "require_1h_htf": True,
+            "max_sl_pct": 0.012,
+            "min_swing_bars": 3,
+            "one_per_day": True,
+        }
 
     return KBStrategy(
         strategy_id=_slugify(title),
@@ -399,6 +452,7 @@ def _parse_section_to_strategy(title: str, section: str) -> KBStrategy:
         dsl_dict=dsl_dict,
         raw_section=section,
         params=params,
+        timeframe=exec_tf,
     )
 
 
@@ -1671,14 +1725,196 @@ def evaluate_rvol_probability_at(
     return hit
 
 
+def _compute_1h_ema_bias_series(work: pd.DataFrame) -> pd.Series:
+    """Return causal 1H bias (+1 bull, -1 bear, 0 neutral) forward-filled onto work index."""
+    if len(work) < 12:
+        return pd.Series(0, index=work.index, dtype=int)
+    df1h = resample_ohlcv(work, "1h")
+    if df1h.empty:
+        return pd.Series(0, index=work.index, dtype=int)
+    ema10 = df1h["close"].ewm(span=10, adjust=False).mean()
+    bias_1h = pd.Series(np.where(df1h["close"] > ema10, 1, np.where(df1h["close"] < ema10, -1, 0)), index=df1h.index)
+    return bias_1h.shift(1).reindex(work.index, method="ffill").fillna(0).astype(int)
+
+
+def evaluate_smc_sweep_choch_at(
+    work: pd.DataFrame,
+    idx_pos: int,
+    pdhl_by_date: dict[Any, tuple[float, float]],
+    rvol_tod_series: pd.Series | None = None,
+    vwap_series: pd.Series | None = None,
+    atr_series: pd.Series | None = None,
+    cdh_series: pd.Series | None = None,
+    cdl_series: pd.Series | None = None,
+    h1_bias_series: pd.Series | None = None,
+    start_time: time = time(9, 30),
+    end_time: time = time(13, 0),
+    tick_size: float = 0.05,
+    allowed_direction: str = "BOTH",
+    min_rvol_tod: float = 1.3,
+    rr_ratio: float = 2.0,
+    require_vwap: bool = True,
+    max_sweep_age: int = 5,
+    include_cdhl: bool = False,
+    require_1h_htf: bool = False,
+    max_sl_pct: float = 0.010,
+    min_swing_bars: int = 2,
+    **_unused: Any,
+) -> dict[str, Any] | None:
+    """Check SMC/ICT Liquidity Sweep (PDH/PDL and/or CDH/CDL) -> Displacement MSS/CHoCH."""
+    if idx_pos < 6 or idx_pos >= len(work):
+        return None
+    bar_ts = work.index[idx_pos].to_pydatetime()
+    if not (start_time <= bar_ts.time() < end_time):
+        return None
+    bar_date = bar_ts.date()
+    if work.index[idx_pos - 1].date() != bar_date:
+        return None
+
+    levels = pdhl_by_date.get(bar_date)
+    if levels is None:
+        return None
+    pdh, pdl = levels
+
+    r_tod_s = rvol_tod_series if rvol_tod_series is not None else compute_rvol_tod_series(work)
+    r_tod = float(r_tod_s.iloc[idx_pos])
+    if r_tod < min_rvol_tod:
+        return None
+
+    vwap_s = vwap_series if vwap_series is not None else compute_multi_session_vwap(work)
+    raw_vw = vwap_s.iloc[idx_pos]
+    if require_vwap and (pd.isna(raw_vw) or float(raw_vw) <= 0):
+        return None
+    vw = float(raw_vw) if pd.notna(raw_vw) else 0.0
+
+    cdh_arr: np.ndarray | None = None
+    cdl_arr: np.ndarray | None = None
+    if include_cdhl:
+        if cdh_series is not None and cdl_series is not None:
+            cdh_s, cdl_s = cdh_series, cdl_series
+        else:
+            cdh_s, cdl_s = compute_cdh_cdl_levels(work)
+        if pd.isna(cdh_s.iloc[idx_pos]) or pd.isna(cdl_s.iloc[idx_pos]):
+            return None
+        cdh_arr = cdh_s.to_numpy()
+        cdl_arr = cdl_s.to_numpy()
+
+    h1_arr: np.ndarray | None = None
+    if require_1h_htf:
+        h1_s = h1_bias_series if h1_bias_series is not None else _compute_1h_ema_bias_series(work)
+        h1_arr = h1_s.to_numpy()
+
+    curr = work.iloc[idx_pos]
+    c = float(curr["close"])
+    o = float(curr["open"])
+    atr_vals = atr_series if atr_series is not None else compute_atr(work, period=14)
+    at = float(atr_vals.iloc[idx_pos])
+    if not np.isfinite(at) or at <= 0:
+        return None
+
+    highs = work["high"].to_numpy()
+    lows = work["low"].to_numpy()
+    closes = work["close"].to_numpy()
+    dates = work.index.date
+    times = work.index.time
+
+    # Replay today's bars up to idx_pos to maintain exact causal sweep -> MSS/CHoCH state.
+    day_start = idx_pos
+    while day_start > 0 and dates[day_start - 1] == bar_date:
+        day_start -= 1
+
+    sweep_idx: int | None = None
+    sweep_dir: str | None = None
+    sweep_ext = 0.0
+    sweep_ref = 0.0
+
+    for k in range(day_start + 1, idx_pos):
+        if not (start_time <= times[k] < end_time):
+            continue
+        if sweep_idx is not None:
+            if (k - sweep_idx) > max_sweep_age or (sweep_dir == "BUY" and lows[k] < sweep_ext) or (sweep_dir == "SELL" and highs[k] > sweep_ext):
+                sweep_idx = None
+                sweep_dir = None
+
+        if k - day_start >= min_swing_bars:
+            win_start = max(day_start, k - 4)
+            ssl_hit = lows[k] < pdl <= closes[k]
+            bsl_hit = highs[k] > pdh >= closes[k]
+            if include_cdhl and cdh_arr is not None and cdl_arr is not None:
+                if not np.isnan(cdl_arr[k]):
+                    ssl_hit = ssl_hit or (lows[k] < cdl_arr[k] <= closes[k])
+                if not np.isnan(cdh_arr[k]):
+                    bsl_hit = bsl_hit or (highs[k] > cdh_arr[k] >= closes[k])
+
+            if include_cdhl and ssl_hit and bsl_hit:
+                continue
+            if allowed_direction in ("BUY", "BOTH") and ssl_hit:
+                sweep_idx = k
+                sweep_dir = "BUY"
+                sweep_ext = float(lows[k])
+                sweep_ref = float(np.max(highs[win_start:k]))
+            elif allowed_direction in ("SELL", "BOTH") and bsl_hit:
+                sweep_idx = k
+                sweep_dir = "SELL"
+                sweep_ext = float(highs[k])
+                sweep_ref = float(np.min(lows[win_start:k]))
+
+    if sweep_idx is None or sweep_dir is None:
+        return None
+    if (idx_pos - sweep_idx) > max_sweep_age or (sweep_dir == "BUY" and lows[idx_pos] < sweep_ext) or (sweep_dir == "SELL" and highs[idx_pos] > sweep_ext):
+        return None
+    if require_1h_htf and h1_arr is not None:
+        if sweep_dir == "BUY" and int(h1_arr[idx_pos]) != 1:
+            return None
+        if sweep_dir == "SELL" and int(h1_arr[idx_pos]) != -1:
+            return None
+
+    direction: str | None = None
+    if sweep_dir == "BUY" and c > sweep_ref and c > o and (not require_vwap or c > vw):
+        direction = "BUY"
+    elif sweep_dir == "SELL" and c < sweep_ref and c < o and (not require_vwap or c < vw):
+        direction = "SELL"
+
+    if direction is None:
+        return None
+
+    ep = round_to_tick(c, tick_size)
+    if ep <= 0:
+        return None
+    if direction == "BUY":
+        sl = round_to_tick(sweep_ext - 0.1 * at, tick_size)
+        rk = ep - sl
+        tg = round_to_tick(ep + rr_ratio * rk, tick_size)
+    else:
+        sl = round_to_tick(sweep_ext + 0.1 * at, tick_size)
+        rk = sl - ep
+        tg = round_to_tick(ep - rr_ratio * rk, tick_size)
+    if tg <= 0 or rk < 0.002 * ep or rk > max_sl_pct * ep:
+        return None
+
+    hit = _build_trade_hit(direction, ep, sl, tg, at)
+    hit["rvol"] = round(r_tod, 2)
+    hit["smc_context"] = summarize_smc_context(work, sweep_idx, idx_pos, direction)
+    return hit
+
+
 def evaluate_kb_strategy_latest_bar(
     kb_strategy: KBStrategy,
     candles_5m: pd.DataFrame,
     tick_size: float = 0.05,
     preferred_direction: str | None = None,
+    source_timeframe: str = "5m",
 ) -> dict[str, Any] | None:
-    """Evaluate a verified knowledge_base.md strategy on the latest closed 5m candle."""
+    """Evaluate a verified knowledge_base.md strategy on the latest closed candle across timeframes."""
     work = normalize_candles_df(candles_5m)
+    if len(work) < 2:
+        return None
+    target_tf = normalize_timeframe_label(getattr(kb_strategy, "timeframe", "5m"))
+    if target_tf in ("15m", "30m", "1h") and normalize_timeframe_label(source_timeframe) in ("1m", "5m"):
+        latest_src_ts = work.index[-1].to_pydatetime()
+        if not is_timeframe_bar_close(latest_src_ts, target_tf, source_timeframe=source_timeframe):
+            return None
+        work = resample_ohlcv(work, target_tf)
     if len(work) < 20:
         return None
 
@@ -1807,6 +2043,20 @@ def evaluate_kb_strategy_latest_bar(
             work,
             idx_pos=len(work) - 1,
             orb_by_date=orb_levels,
+            start_time=kb_strategy.start_time_ist,
+            end_time=kb_strategy.end_time_ist,
+            tick_size=tick_size,
+            allowed_direction=allowed_dir,
+            **kb_strategy.params,
+        )
+
+    if kb_strategy.rule_kind in ("smc_liquidity_sweep", "ict_external_liquidity"):
+        pdhl = compute_previous_day_hl(work)
+        allowed_dir = preferred_direction or kb_strategy.direction
+        return evaluate_smc_sweep_choch_at(
+            work,
+            idx_pos=len(work) - 1,
+            pdhl_by_date=pdhl,
             start_time=kb_strategy.start_time_ist,
             end_time=kb_strategy.end_time_ist,
             tick_size=tick_size,
@@ -2271,6 +2521,36 @@ def _backtest_rule_kind_symbol(
             slippage_tax_pct,
             one_per_day=bool(kb_strategy.params.get("one_per_day", True)),
         )
+    if kind in ("smc_liquidity_sweep", "ict_external_liquidity"):
+        pdhl = compute_previous_day_hl(work)
+        if not pdhl:
+            return []
+        rvol_tod_s = compute_rvol_tod_series(work)
+        vwap_s = compute_multi_session_vwap(work)
+        cdh_s, cdl_s = compute_cdh_cdl_levels(work) if kb_strategy.params.get("include_cdhl") else (None, None)
+        h1_s = _compute_1h_ema_bias_series(work) if kb_strategy.params.get("require_1h_htf") else None
+        return _run_bar_evaluator_backtest(
+            symbol,
+            work,
+            6,
+            lambda idx: evaluate_smc_sweep_choch_at(
+                work,
+                idx_pos=idx,
+                pdhl_by_date=pdhl,
+                rvol_tod_series=rvol_tod_s,
+                vwap_series=vwap_s,
+                atr_series=atr_series,
+                cdh_series=cdh_s,
+                cdl_series=cdl_s,
+                h1_bias_series=h1_s,
+                start_time=kb_strategy.start_time_ist,
+                end_time=kb_strategy.end_time_ist,
+                allowed_direction=kb_strategy.direction,
+                **kb_strategy.params,
+            ),
+            slippage_tax_pct,
+            one_per_day=bool(kb_strategy.params.get("one_per_day", True)),
+        )
     return []
 
 
@@ -2304,49 +2584,51 @@ def backtest_kb_strategy(
     all_trades: list[SimulatedTrade] = []
     tested_symbols: list[str] = []
 
+    target_tf = normalize_timeframe_label(getattr(kb_strategy, "timeframe", "5m"))
     for sym, df_5m in historical_data.items():
         if df_5m is None or df_5m.empty:
             continue
         tested_symbols.append(sym)
+        df_run = resample_ohlcv(normalize_candles_df(df_5m), target_tf) if target_tf in ("15m", "30m", "1h") else df_5m
         if kb_strategy.rule_kind == "double_inverted_hammer":
             all_trades.extend(
                 _backtest_double_inverted_hammer_symbol(
-                    sym, df_5m, kb_strategy, slippage_tax_pct=slippage_tax_pct
+                    sym, df_run, kb_strategy, slippage_tax_pct=slippage_tax_pct
                 )
             )
         elif kb_strategy.rule_kind == "frvp_fakeout":
             all_trades.extend(
                 _backtest_frvp_symbol(
-                    sym, df_5m, kb_strategy, slippage_tax_pct=slippage_tax_pct
+                    sym, df_run, kb_strategy, slippage_tax_pct=slippage_tax_pct
                 )
             )
         elif kb_strategy.rule_kind == "bos_ote_retracement":
             all_trades.extend(
                 _backtest_bos_ote_symbol(
-                    sym, df_5m, kb_strategy, slippage_tax_pct=slippage_tax_pct
+                    sym, df_run, kb_strategy, slippage_tax_pct=slippage_tax_pct
                 )
             )
         elif kb_strategy.rule_kind == "byr_momentum_breakout":
             all_trades.extend(
                 _backtest_byr_momentum_symbol(
-                    sym, df_5m, kb_strategy, slippage_tax_pct=slippage_tax_pct
+                    sym, df_run, kb_strategy, slippage_tax_pct=slippage_tax_pct
                 )
             )
         elif kb_strategy.rule_kind == "first_1h_wick_rejection":
             all_trades.extend(
                 _backtest_first_1h_wick_symbol(
-                    sym, df_5m, kb_strategy, slippage_tax_pct=slippage_tax_pct
+                    sym, df_run, kb_strategy, slippage_tax_pct=slippage_tax_pct
                 )
             )
-        elif kb_strategy.rule_kind in ("bullish_flag", "ema_crossover", "prb_breakout", "orb_breakout", "nr7_prb", "rvol_probability"):
+        elif kb_strategy.rule_kind in ("bullish_flag", "ema_crossover", "prb_breakout", "orb_breakout", "nr7_prb", "rvol_probability", "smc_liquidity_sweep", "ict_external_liquidity"):
             all_trades.extend(
                 _backtest_rule_kind_symbol(
-                    sym, df_5m, kb_strategy, slippage_tax_pct=slippage_tax_pct
+                    sym, df_run, kb_strategy, slippage_tax_pct=slippage_tax_pct
                 )
             )
         elif kb_strategy.rule_kind == "json_dsl" and kb_strategy.dsl_dict:
             all_trades.extend(
-                backtest_symbol(sym, df_5m, kb_strategy.dsl_dict, slippage_tax_pct=slippage_tax_pct)
+                backtest_symbol(sym, df_run, kb_strategy.dsl_dict, slippage_tax_pct=slippage_tax_pct)
             )
 
     total_trades = len(all_trades)

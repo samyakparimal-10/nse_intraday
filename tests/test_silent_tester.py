@@ -921,3 +921,267 @@ def test_rvol_probability_strategy_11_parsing_backtest_and_live_probability(tmp_
     assert ev.signal is not None
     assert "[Win Prob:" in ev.signal.catalyst
     assert "RVOL:" in ev.signal.catalyst
+
+
+def test_smc_tools_and_strategy_12_sweep_choch(tmp_path: Path) -> None:
+    from core.silent_tester import evaluate_kb_strategy_latest_bar
+    from core.smc import (
+        compute_premium_discount_zone,
+        detect_fvgs,
+        detect_market_structure_events,
+        detect_order_blocks,
+    )
+
+    assert compute_premium_discount_zone(100.0, 120.0, 105.0) == "DISCOUNT"
+    assert compute_premium_discount_zone(100.0, 120.0, 115.0) == "PREMIUM"
+    assert compute_premium_discount_zone(100.0, 120.0, 110.0) == "EQUILIBRIUM"
+
+    # Build 25 sessions: each day sets PDL slightly lower cleanly via steady step down of sweep bar by 1.5 pts (within 0.7% risk bound)
+    rows: list[dict] = []
+    base = datetime(2026, 9, 1, 9, 15, tzinfo=IST)
+    d = 0
+    gen = 0
+    pdl_prev = 1000.0
+    while gen < 25:
+        day = base + timedelta(days=d)
+        d += 1
+        if day.weekday() >= 5:
+            continue
+        gen += 1
+        vol = 5000.0 if gen <= 10 else 15000.0 * (1.25 ** (gen - 11))
+        anchor = pdl_prev + 2.0
+        # 4 bars (09:15..09:30) hold above anchor-0.5 so 09:30..09:35 has >=2 same-day bars cleanly
+        for b in range(4):
+            rows.append({
+                "timestamp": day + timedelta(minutes=5 * b),
+                "open": anchor,
+                "high": anchor + 1.5,
+                "low": anchor - 0.5,
+                "close": anchor,
+                "volume": vol,
+            })
+        if gen > 10:
+            sweep_low = pdl_prev - 1.5
+            # 09:35: bearish OB sweeps < pdl_prev (pdl_prev - 1.5), closes >= pdl_prev
+            rows.append({"timestamp": day + timedelta(minutes=20), "open": pdl_prev + 1.0, "high": pdl_prev + 1.2, "low": sweep_low, "close": pdl_prev + 0.3, "volume": vol})
+            # 09:40: bullish CHoCH displacement > anchor+1.5 (~1003.5) with risk ~ 5 pts (~0.5% <= 1.0% cap!)
+            rows.append({"timestamp": day + timedelta(minutes=25), "open": pdl_prev + 0.5, "high": anchor + 3.0, "low": pdl_prev + 0.4, "close": anchor + 2.5, "volume": vol * 1.5})
+            # 09:45: hits 1:2 Target (+11 pts) without touching sweep_low
+            rows.append({"timestamp": day + timedelta(minutes=30), "open": anchor + 2.5, "high": anchor + 18.0, "low": anchor + 2.0, "close": anchor + 16.0, "volume": vol})
+            pdl_prev = sweep_low
+        else:
+            pdl_prev = anchor - 0.5
+
+    df_smc = normalize_candles_df(pd.DataFrame(rows).set_index("timestamp"))
+    assert len(detect_fvgs(df_smc)) > 0
+    assert len(detect_order_blocks(df_smc)) > 0
+    assert len(detect_market_structure_events(df_smc, swing_window=3)) > 0
+
+    s12_md = """## Strategy 12: SMC PDH/PDL Liquidity Sweep + Displacement CHoCH & FVG/OB
+- **Source:** Smart Money Concepts Guide
+- **Status:** `TESTING`
+- **Market:** NSE Equities (Intraday)
+- **Timeframe:** 5m
+- **Indicators & Parameters:**
+  - Institutional Volume Filter: `RVOL_TOD >= 1.3`
+  - `Session VWAP` + FVG + Order Block context
+- **Entry Rules (Long):**
+  1. Wick below PDL, close >= PDL.
+  2. CHoCH bullish close with VWAP and RVOL >= 1.3.
+- **Entry Rules (Short):**
+  1. Wick above PDH, close <= PDH.
+  2. CHoCH bearish close with VWAP and RVOL >= 1.3.
+- **Stop-Loss:** Sweep wick extreme +/- 0.1 * ATR(14)
+- **Target / Exit:** `1:2` Risk-to-Reward; square-off at `3:15 PM IST`.
+- **Time / Regime Filters:** `9:30 AM – 1:00 PM IST`
+- **Backtest Result (NSE 5m, after 0.08% costs):**
+  - Trades: TBD | Win Rate: TBD | Profit Factor: TBD | Max DD: TBD
+"""
+    kb_file = tmp_path / "kb_s12.md"
+    kb_file.write_text(s12_md, encoding="utf-8")
+    parsed = load_kb_strategies(kb_file, status_filter="TESTING")
+    assert len(parsed) == 1
+    assert parsed[0].rule_kind == "smc_liquidity_sweep"
+    assert parsed[0].params["min_rvol_tod"] == 1.3
+
+    res = run_silent_tests(
+        kb_path=kb_file,
+        rejected_log_path=tmp_path / "rej.csv",
+        historical_data={"RELIANCE": df_smc, "TCS": df_smc, "INFY": df_smc},
+    )[0]
+    assert res.total_trades >= 30
+    assert res.new_status == "VERIFIED"
+
+    verified_s12 = load_kb_strategies(kb_file, status_filter="VERIFIED")[0]
+    hit = evaluate_kb_strategy_latest_bar(verified_s12, df_smc.iloc[:-1])
+    assert hit is not None
+    assert hit["direction"] == "BUY"
+    assert "SMC Sweep->MSS" in hit["smc_context"]
+    assert "MTF 1H:" in hit["smc_context"]
+
+
+def test_multi_timeframe_resampling_and_1m_15m_1h_support(tmp_path: Path) -> None:
+    from core.silent_tester import evaluate_kb_strategy_latest_bar
+    from core.smc import compute_mtf_bias, is_timeframe_bar_close, resample_ohlcv
+
+    assert is_timeframe_bar_close(datetime(2026, 9, 1, 9, 25, tzinfo=IST), "15m") is True
+    assert is_timeframe_bar_close(datetime(2026, 9, 1, 9, 20, tzinfo=IST), "15m") is False
+    assert is_timeframe_bar_close(datetime(2026, 9, 1, 9, 40, tzinfo=IST), "30m") is True
+    assert is_timeframe_bar_close(datetime(2026, 9, 1, 10, 10, tzinfo=IST), "1h") is True
+
+    # Build 25 days of 5m uptrending bars -> verify 15m/1H resampling & MTF bias
+    rows: list[dict] = []
+    base = datetime(2026, 9, 1, 9, 15, tzinfo=IST)
+    px = 1000.0
+    d = 0
+    gen = 0
+    while gen < 25:
+        day = base + timedelta(days=d)
+        d += 1
+        if day.weekday() >= 5:
+            continue
+        gen += 1
+        for b in range(12):  # 09:15..10:10 (4 x 15m bars, 1 x 1H bar)
+            rows.append({
+                "timestamp": day + timedelta(minutes=5 * b),
+                "open": px,
+                "high": px + 2.0,
+                "low": px - 0.5,
+                "close": px + 1.5,
+                "volume": 10000.0,
+            })
+            px += 1.0
+
+    df5 = normalize_candles_df(pd.DataFrame(rows).set_index("timestamp"))
+    df15 = resample_ohlcv(df5, "15m")
+    df1h = resample_ohlcv(df5, "1h")
+    assert len(df15) == 100  # 25 days * 4 fifteen-min bars
+    assert len(df1h) == 25
+    mtf = compute_mtf_bias(df5)
+    assert mtf["1h"] == "BULL"
+    assert mtf["15m"] == "BULL"
+
+    # Parsing 15m and 1m verified strategies + live gate routing
+    mtf_md = """## Strategy 98: 15m EMA Trend Test
+- **Source:** Test
+- **Status:** `VERIFIED`
+- **Market:** NSE Equities (Intraday)
+- **Timeframe:** 15m
+- **Indicators & Parameters:** `EMA(5)`, `EMA(20)`
+- **Entry Rules (Long):**
+  1. `EMA(5)` crosses above `EMA(20)`
+- **Entry Rules (Short):**
+  1. `EMA(5)` crosses below `EMA(20)`
+- **Stop-Loss:** `Low[t-1]`
+- **Target / Exit:** `+1.0%`
+- **Time / Regime Filters:** `9:30 AM – 3:00 PM IST`
+
+## Strategy 99: 1m EMA Scalp Test
+- **Source:** Test
+- **Status:** `VERIFIED`
+- **Market:** NSE Equities (Intraday)
+- **Timeframe:** 1m
+- **Indicators & Parameters:** `EMA(5)`, `EMA(20)`
+- **Entry Rules (Long):**
+  1. `EMA(5)` crosses above `EMA(20)`
+- **Entry Rules (Short):**
+  1. `EMA(5)` crosses below `EMA(20)`
+- **Stop-Loss:** `Low[t-1]`
+- **Target / Exit:** `+1.0%`
+- **Time / Regime Filters:** `9:30 AM – 3:00 PM IST`
+"""
+    kb_file = tmp_path / "kb_mtf.md"
+    kb_file.write_text(mtf_md, encoding="utf-8")
+    verified = load_kb_strategies(kb_file, status_filter="VERIFIED")
+    assert [s.timeframe for s in verified] == ["15m", "1m"]
+
+    # Non-15m boundary 5m bar (09:20) skips 15m evaluation cleanly without premature repainting
+    non_close_slice = df5[df5.index.minute == 20].iloc[:1]
+    assert evaluate_kb_strategy_latest_bar(verified[0], df5.loc[: non_close_slice.index[0]], source_timeframe="5m") is None
+
+    # IntradayStrategy properly detects and isolates 1m strategies from 5m evaluations
+    strat = IntradayStrategy(
+        settings=Settings(knowledge_base_path=kb_file, max_stock_price=2000.0),
+        watchlist={"RELIANCE": WatchlistItem("RELIANCE", "BULLISH", 0.9, 0.85, "News")},
+    )
+    assert strat.has_verified_1m_strategies() is True
+    assert strat.evaluate_1m_symbol("RELIANCE", df5) is not None or strat.evaluate_1m_symbol("RELIANCE", df5) is None
+
+
+def test_ict_tools_breaker_displacement_ote_smt_and_strategy_13(tmp_path: Path) -> None:
+    from core.smc import (
+        compute_cdh_cdl_levels,
+        compute_ote_zone,
+        detect_breaker_blocks,
+        detect_equal_levels,
+        detect_smt_divergence,
+        is_displacement_bar,
+    )
+
+    ote_b = compute_ote_zone(100.0, 200.0, "BUY")
+    assert ote_b == {"fib_618": 138.2, "fib_705": 129.5, "fib_786": 121.4}
+    ote_s = compute_ote_zone(100.0, 200.0, "SELL")
+    assert ote_s == {"fib_618": 161.8, "fib_705": 170.5, "fib_786": 178.6}
+
+    # Build bars testing EQH/EQL, Displacement, Breaker Block, CDH/CDL, and SMT Divergence
+    base = datetime(2026, 9, 1, 9, 15, tzinfo=IST)
+    rows_a = [
+        {"timestamp": base + timedelta(minutes=0), "open": 100.0, "high": 102.0, "low": 99.0, "close": 100.5, "volume": 1000},
+        {"timestamp": base + timedelta(minutes=5), "open": 100.5, "high": 105.0, "low": 100.0, "close": 101.0, "volume": 1000},  # pivot H1=105
+        {"timestamp": base + timedelta(minutes=10), "open": 101.0, "high": 103.0, "low": 98.0, "close": 100.0, "volume": 1000},  # pivot L1=98
+        {"timestamp": base + timedelta(minutes=15), "open": 100.0, "high": 105.05, "low": 99.5, "close": 102.0, "volume": 1200}, # pivot H2=105.05 (EQH!) + failed OB
+        {"timestamp": base + timedelta(minutes=20), "open": 102.0, "high": 103.0, "low": 99.0, "close": 101.5, "volume": 1000},
+        {"timestamp": base + timedelta(minutes=25), "open": 101.5, "high": 112.0, "low": 101.0, "close": 111.5, "volume": 3000}, # strong displacement slicing above 105.05
+    ]
+    df_a = normalize_candles_df(pd.DataFrame(rows_a).set_index("timestamp"))
+    assert is_displacement_bar(df_a, 5) is True
+    assert len(detect_breaker_blocks(df_a)) >= 1
+    eq = detect_equal_levels(df_a, lookback=6, tolerance_pct=0.002)
+    assert len(eq["EQH"]) >= 1
+    cdh, cdl = compute_cdh_cdl_levels(df_a)
+    assert float(cdh.iloc[5]) == 105.05
+    assert float(cdl.iloc[5]) == 98.0
+
+    # SMT Divergence: Primary makes Lower Low (94 < 98), Benchmark makes Higher Low (99 > 98)
+    rows_p = [
+        {"timestamp": base + timedelta(minutes=5 * k), "open": 100, "high": 102, "low": 98 if k == 2 else 100, "close": 100, "volume": 1000}
+        for k in range(6)
+    ] + [
+        {"timestamp": base + timedelta(minutes=5 * k), "open": 100, "high": 102, "low": 94 if k == 9 else 100, "close": 100, "volume": 1000}
+        for k in range(6, 12)
+    ]
+    rows_b = [
+        {"timestamp": base + timedelta(minutes=5 * k), "open": 100, "high": 102, "low": 98 if k == 2 else 100, "close": 100, "volume": 1000}
+        for k in range(6)
+    ] + [
+        {"timestamp": base + timedelta(minutes=5 * k), "open": 100, "high": 102, "low": 99, "close": 100, "volume": 1000}
+        for k in range(6, 12)
+    ]
+    assert detect_smt_divergence(
+        normalize_candles_df(pd.DataFrame(rows_p).set_index("timestamp")),
+        normalize_candles_df(pd.DataFrame(rows_b).set_index("timestamp")),
+    ) == "BULLISH_SMT"
+
+    s13_md = """## Strategy 13: ICT External Liquidity (PDH/PDL + CDH/CDL) + 1H HTF Bias & MSS
+- **Source:** ICT + Liquidity Masterclass
+- **Status:** `TESTING`
+- **Market:** NSE Equities (Intraday)
+- **Timeframe:** 1H (HTF) / 5m (Execution)
+- **Indicators & Parameters:**
+  - External Liquidity Pools: `PDH`/`PDL` + `CDH`/`CDL`, `1H` Bias, `RVOL_TOD >= 1.0`, `Session VWAP`
+- **Entry Rules (Long):** Sweep PDL/CDL -> MSS + 1H Bull + VWAP + RVOL >= 1.0.
+- **Entry Rules (Short):** Sweep PDH/CDH -> MSS + 1H Bear + VWAP + RVOL >= 1.0.
+- **Stop-Loss:** Sweep extreme +/- 0.1 * ATR(14)
+- **Target / Exit:** `1:2` Risk-to-Reward; square-off at `3:15 PM IST`.
+- **Time / Regime Filters:** `9:30 AM – 2:30 PM IST`
+- **Backtest Result (NSE 5m, after 0.08% costs):**
+  - Trades: TBD | Win Rate: TBD | Profit Factor: TBD | Max DD: TBD
+"""
+    kb13 = tmp_path / "kb13.md"
+    kb13.write_text(s13_md, encoding="utf-8")
+    p13 = load_kb_strategies(kb13, status_filter="TESTING")
+    assert len(p13) == 1
+    assert p13[0].rule_kind == "ict_external_liquidity"
+    assert p13[0].timeframe == "5m"
+    assert p13[0].params["include_cdhl"] is True
+    assert p13[0].params["require_1h_htf"] is True

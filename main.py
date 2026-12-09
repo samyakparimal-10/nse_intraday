@@ -109,6 +109,7 @@ class TradingBotOrchestrator:
 
         self._history_lock = threading.RLock()
         self._candles_5m: dict[str, pd.DataFrame] = {}
+        self._candles_1m: dict[str, pd.DataFrame] = {}
         self._api: Any = None
         self._active_instruments: dict[str, dict[str, str]] = {}
         self._reserve_pool: list[WatchlistItem] = []
@@ -211,7 +212,7 @@ class TradingBotOrchestrator:
         self._send_watchlist_summary(result.get("watchlist", []), today_str)
         return result
 
-    def _append_5m_candle(self, candle: Candle) -> pd.DataFrame:
+    def _append_candle(self, store: dict[str, pd.DataFrame], candle: Candle) -> pd.DataFrame:
         row_df = pd.DataFrame(
             [
                 {
@@ -225,7 +226,7 @@ class TradingBotOrchestrator:
             index=pd.DatetimeIndex([candle.timestamp], name="timestamp"),
         )
         with self._history_lock:
-            existing = self._candles_5m.get(candle.symbol)
+            existing = store.get(candle.symbol)
             if existing is None or existing.empty:
                 merged = row_df
             else:
@@ -233,42 +234,15 @@ class TradingBotOrchestrator:
                 merged = merged[~merged.index.duplicated(keep="last")].sort_index()
                 if len(merged) > 400:
                     merged = merged.iloc[-400:]
-            self._candles_5m[candle.symbol] = merged
+            store[candle.symbol] = merged
             return merged.copy()
 
-    def handle_closed_candle(self, candle: Candle) -> None:
-        """Process a completed 1m or 5m candle from the WebSocket feed."""
-        # Monitor OPEN signals on every completed 1m candle for fast SL/Target tracking.
-        if candle.timeframe == "1m":
-            transitions = self.tracker.on_candle(
-                symbol=candle.symbol,
-                high=candle.high,
-                low=candle.low,
-                close=candle.close,
-                timestamp=candle.timestamp,
-            )
-            for sig in transitions:
-                self.notifier.send_outcome_alert(sig)
-            return
+    def _append_5m_candle(self, candle: Candle) -> pd.DataFrame:
+        return self._append_candle(self._candles_5m, candle)
 
-        if candle.timeframe != "5m":
-            return
-
-        # Also check tracker on 5m close in case a 1m transition wasn't processed yet.
-        transitions = self.tracker.on_candle(
-            symbol=candle.symbol,
-            high=candle.high,
-            low=candle.low,
-            close=candle.close,
-            timestamp=candle.timestamp,
-        )
-        for sig in transitions:
-            self.notifier.send_outcome_alert(sig)
-
-        df_5m = self._append_5m_candle(candle)
-        ev = self.strategy.evaluate_symbol(candle.symbol, df_5m)
+    def _dispatch_signal_evaluation(self, candle: Candle, ev: Any) -> None:
         if not ev.triggered or ev.signal is None:
-            logger.info("[5m] %-12s C=%.2f | %s", candle.symbol, candle.close, ev.reason)
+            logger.info("[%s] %-12s C=%.2f | %s", candle.timeframe, candle.symbol, candle.close, ev.reason)
             return
 
         plan = self.risk_manager.evaluate_and_register(ev.signal)
@@ -291,6 +265,44 @@ class TradingBotOrchestrator:
                 max_capital=self.settings.max_capital_per_trade,
                 leverage=self.settings.intraday_leverage,
             )
+
+    def handle_closed_candle(self, candle: Candle) -> None:
+        """Process a completed 1m or 5m candle from the WebSocket feed across timeframes."""
+        # Monitor OPEN signals on every completed 1m candle for fast SL/Target tracking.
+        if candle.timeframe == "1m":
+            transitions = self.tracker.on_candle(
+                symbol=candle.symbol,
+                high=candle.high,
+                low=candle.low,
+                close=candle.close,
+                timestamp=candle.timestamp,
+            )
+            for sig in transitions:
+                self.notifier.send_outcome_alert(sig)
+            if self.strategy.has_verified_1m_strategies():
+                df_1m = self._append_candle(self._candles_1m, candle)
+                ev_1m = self.strategy.evaluate_1m_symbol(candle.symbol, df_1m)
+                if ev_1m is not None:
+                    self._dispatch_signal_evaluation(candle, ev_1m)
+            return
+
+        if candle.timeframe != "5m":
+            return
+
+        # Also check tracker on 5m close in case a 1m transition wasn't processed yet.
+        transitions = self.tracker.on_candle(
+            symbol=candle.symbol,
+            high=candle.high,
+            low=candle.low,
+            close=candle.close,
+            timestamp=candle.timestamp,
+        )
+        for sig in transitions:
+            self.notifier.send_outcome_alert(sig)
+
+        df_5m = self._append_5m_candle(candle)
+        ev = self.strategy.evaluate_symbol(candle.symbol, df_5m)
+        self._dispatch_signal_evaluation(candle, ev)
 
     def _filter_instruments_by_price(
         self,
