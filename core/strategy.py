@@ -741,9 +741,11 @@ class IntradayStrategy:
 
         sug_sl: float | None = None
         sug_tgt: float | None = None
-        if setup_type == "VWAP_TREND":
-            # Prevent tight midday 1.5*ATR micro-stops (e.g. 0.16%-0.35%) from noise stop-outs.
-            min_risk = max(latest_atr * self.settings.atr_sl_multiplier, latest_close * 0.0055)
+        min_noise_floor = latest_close * 0.0055
+        raw_atr_sl = latest_atr * self.settings.atr_sl_multiplier
+        if setup_type == "VWAP_TREND" or raw_atr_sl < min_noise_floor:
+            # Prevent tight midday 1.5*ATR micro-stops (e.g. 0.16%-0.45%) on both ORB and VWAP_TREND.
+            min_risk = max(raw_atr_sl, min_noise_floor)
             tick = self.settings.tick_size
             sign = 1.0 if direction == "BUY" else -1.0
             entry_r = round(round(latest_close / tick) * tick, 2)

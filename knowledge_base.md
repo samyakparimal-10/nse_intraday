@@ -239,26 +239,29 @@
   - Trades: 110 | Win Rate: 50.9% | Profit Factor: 1.53 | Max DD: 5.45%
 
 
-## Strategy 12: SMC PDH/PDL Liquidity Sweep + Displacement CHoCH & FVG/OB
+## Strategy 12: SMC PDH/PDL Liquidity Sweep + Displacement CHoCH & FVG/OB (1H HTF Aligned)
 - **Source:** Smart Money Concepts (SMC) Mastery & ULTIMATE SMC Guide (Adapted for NSE Intraday)
 - **Status:** `VERIFIED`
 - **Market:** NSE Equities (Intraday)
-- **Timeframe:** 5m execution on 1D Major Liquidity Pools (`PDH` / `PDL`) + 3-Candle FVG & Order Block context
+- **Timeframe:** 1H (HTF Institutional Bias) / 5m (Execution)
 - **Indicators & Parameters:**
+  - Higher-Timeframe Narrative: `1H Close vs EMA(10)` (strictly closed prior 1H candle bias)
   - Major Daily Liquidity Pools: Previous Day High (`BSL = PDH`) & Previous Day Low (`SSL = PDL`)
   - Institutional Volume Filter: `RVOL_TOD >= 1.3` (cumulative intraday volume vs 10-day same-time baseline)
   - Structural Confirmation: `CHoCH` break of 4-bar internal swing (`max_sweep_age = 5` bars), `Session VWAP` alignment, plus automated `FVG` & `Order Block` zone detection (`core/smc.py`)
 - **Entry Rules (Long):**
-  1. **Sell-Side Liquidity Sweep (`SSL`):** Price wicks below `PDL` and closes back inside (`Low[s] < PDL <= Close[s]`).
-  2. **Displacement `CHoCH`:** Within `1–5` bars without breaking `Low[s]`, a bullish candle closes above the 4-bar pre-sweep high while `Close > VWAP` and `RVOL_TOD >= 1.3`.
+  1. `1H` HTF Bias is Bullish (`Close_1H > EMA10_1H`).
+  2. **Sell-Side Liquidity Sweep (`SSL`):** Price wicks below `PDL` and closes back inside (`Low[s] < PDL <= Close[s]`).
+  3. **Displacement `CHoCH`:** Within `1–5` bars without breaking `Low[s]`, a bullish candle closes above the 4-bar pre-sweep high while `Close > VWAP` and `RVOL_TOD >= 1.3`.
 - **Entry Rules (Short):**
-  1. **Buy-Side Liquidity Sweep (`BSL`):** Price wicks above `PDH` and closes back inside (`High[s] > PDH >= Close[s]`).
-  2. **Displacement `CHoCH`:** Within `1–5` bars without breaking `High[s]`, a bearish candle closes below the 4-bar pre-sweep low while `Close < VWAP` and `RVOL_TOD >= 1.3`.
-- **Stop-Loss:** Sweep wick extreme `± 0.1 * ATR(14)` (`0.2%–1.0%` structural risk bound).
+  1. `1H` HTF Bias is Bearish (`Close_1H < EMA10_1H`).
+  2. **Buy-Side Liquidity Sweep (`BSL`):** Price wicks above `PDH` and closes back inside (`High[s] > PDH >= Close[s]`).
+  3. **Displacement `CHoCH`:** Within `1–5` bars without breaking `High[s]`, a bearish candle closes below the 4-bar pre-sweep low while `Close < VWAP` and `RVOL_TOD >= 1.3`.
+- **Stop-Loss:** Sweep wick extreme `± 0.1 * ATR(14)` (`0.40%–1.2%` structural risk bound).
 - **Target / Exit:** `1:2` Risk-to-Reward (`opposing liquidity`); max 1 setup/day per stock; intraday square-off at `3:15 PM IST`.
-- **Time / Regime Filters:** `9:30 AM – 1:00 PM IST` NSE institutional morning/midday liquidity window.
+- **Time / Regime Filters:** `9:30 AM – 2:30 PM IST` NSE active institutional liquidity window.
 - **Backtest Result (NSE 5m, after 0.08% costs):**
-  - Trades: 92 | Win Rate: 50.0% | Profit Factor: 1.35 | Max DD: 5.79%
+  - Trades: 9 | Win Rate: 77.8% | Profit Factor: 3.48 | Max DD: 1.52%
 
 
 ## Strategy 13: ICT External Liquidity (PDH/PDL + CDH/CDL) + 1H HTF Bias & MSS

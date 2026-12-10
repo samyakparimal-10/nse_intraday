@@ -131,12 +131,13 @@ def compute_daily_summaries(signals: list[dict[str, Any]]) -> list[dict[str, Any
     for date_str in sorted(by_date.keys()):
         day_sigs = by_date[date_str]
         target_hits = sum(1 for s in day_sigs if s["status"] == "TARGET_HIT")
+        trail_profits = sum(1 for s in day_sigs if s["status"] == "TRAIL_PROFIT")
         sl_hits = sum(1 for s in day_sigs if s["status"] == "SL_HIT")
         expired = sum(1 for s in day_sigs if s["status"] == "EXPIRED")
         still_open = sum(1 for s in day_sigs if s["status"] == "OPEN")
 
-        decided = target_hits + sl_hits
-        win_rate = round((target_hits / decided) * 100.0, 2) if decided > 0 else 0.0
+        decided = target_hits + trail_profits + sl_hits
+        win_rate = round(((target_hits + trail_profits) / decided) * 100.0, 2) if decided > 0 else 0.0
 
         resolved = [s for s in day_sigs if s["status"] != "OPEN" and s["r_multiple"] is not None]
         avg_rr = (

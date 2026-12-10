@@ -427,6 +427,8 @@ def _parse_section_to_strategy(title: str, section: str) -> KBStrategy:
             "min_rvol_tod": float(m_rtod.group(1)) if m_rtod else 1.3,
             "rr_ratio": float(m_rr.group(1)) if m_rr else 2.0,
             "require_vwap": "vwap" in sec_clean,
+            "require_1h_htf": ("1h" in sec_clean or "htf" in sec_clean),
+            "max_sl_pct": 0.012,
             "one_per_day": True,
         }
     elif rule_kind == "ict_external_liquidity":
@@ -1761,6 +1763,7 @@ def evaluate_smc_sweep_choch_at(
     max_sweep_age: int = 5,
     include_cdhl: bool = False,
     require_1h_htf: bool = False,
+    min_sl_pct: float = 0.0040,
     max_sl_pct: float = 0.010,
     min_swing_bars: int = 2,
     **_unused: Any,
@@ -1888,12 +1891,24 @@ def evaluate_smc_sweep_choch_at(
     if direction == "BUY":
         sl = round_to_tick(sweep_ext - 0.1 * at, tick_size)
         rk = ep - sl
+        if rk < 0.002 * ep:
+            return None
+        floor_risk = round_to_tick(ep * min_sl_pct, tick_size) if min_sl_pct > 0 else 0.0
+        if floor_risk > rk:
+            rk = floor_risk
+            sl = round_to_tick(ep - rk, tick_size)
         tg = round_to_tick(ep + rr_ratio * rk, tick_size)
     else:
         sl = round_to_tick(sweep_ext + 0.1 * at, tick_size)
         rk = sl - ep
+        if rk < 0.002 * ep:
+            return None
+        floor_risk = round_to_tick(ep * min_sl_pct, tick_size) if min_sl_pct > 0 else 0.0
+        if floor_risk > rk:
+            rk = floor_risk
+            sl = round_to_tick(ep + rk, tick_size)
         tg = round_to_tick(ep - rr_ratio * rk, tick_size)
-    if tg <= 0 or rk < 0.002 * ep or rk > max_sl_pct * ep:
+    if tg <= 0 or rk <= 0 or rk > max_sl_pct * ep:
         return None
 
     hit = _build_trade_hit(direction, ep, sl, tg, at)

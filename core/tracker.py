@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 STATUS_OPEN = "OPEN"
 STATUS_TARGET_HIT = "TARGET_HIT"
+STATUS_TRAIL_PROFIT = "TRAIL_PROFIT"
 STATUS_SL_HIT = "SL_HIT"
 STATUS_EXPIRED = "EXPIRED"
 
@@ -71,6 +72,7 @@ class DailyReport:
     avg_rr: float
     simulated_pnl: float
     signals: list[TrackedSignal]
+    trail_profits: int = 0
 
 
 def _ensure_ist(ts: datetime) -> datetime:
@@ -273,8 +275,13 @@ class SignalTracker:
                     hit_target = low <= sig.target_price
 
                 if hit_sl:
+                    is_trail_locked = (
+                        (sig.direction == "BUY" and sig.stop_loss >= sig.entry_price)
+                        or (sig.direction == "SELL" and sig.stop_loss <= sig.entry_price)
+                    )
+                    close_status = STATUS_TRAIL_PROFIT if is_trail_locked else STATUS_SL_HIT
                     transitions.append(
-                        self._close_signal(sig, STATUS_SL_HIT, sig.stop_loss, ts_ist)
+                        self._close_signal(sig, close_status, sig.stop_loss, ts_ist)
                     )
                 elif hit_target:
                     transitions.append(
@@ -290,10 +297,10 @@ class SignalTracker:
                     )
                     candidate_sl: float | None = None
                     stage_label = ""
-                    if mfe_r >= 1.5:
+                    if mfe_r >= 1.65:
                         candidate_sl = round_to_tick(sig.entry_price + sign * 0.75 * sig.risk_per_share, tick)
                         stage_label = "+0.75R Trail Lock"
-                    elif mfe_r >= 1.0:
+                    elif mfe_r >= 1.30:
                         fee_buf = sig.entry_price * max(0.0, float(self.settings.live_cost_pct))
                         candidate_sl = round_to_tick(sig.entry_price + sign * fee_buf, tick)
                         stage_label = "Breakeven Lock (0R)"
@@ -350,12 +357,13 @@ class SignalTracker:
         signals = self.get_signals_for_date(target_date)
 
         target_hits = sum(1 for s in signals if s.status == STATUS_TARGET_HIT)
+        trail_profits = sum(1 for s in signals if s.status == STATUS_TRAIL_PROFIT)
         sl_hits = sum(1 for s in signals if s.status == STATUS_SL_HIT)
         expired = sum(1 for s in signals if s.status == STATUS_EXPIRED)
         still_open = sum(1 for s in signals if s.status == STATUS_OPEN)
 
-        decided = target_hits + sl_hits
-        win_rate_pct = round((target_hits / decided) * 100.0, 2) if decided > 0 else 0.0
+        decided = target_hits + trail_profits + sl_hits
+        win_rate_pct = round(((target_hits + trail_profits) / decided) * 100.0, 2) if decided > 0 else 0.0
 
         resolved = [s for s in signals if s.status != STATUS_OPEN and s.r_multiple is not None]
         avg_rr = (
@@ -378,4 +386,5 @@ class SignalTracker:
             avg_rr=avg_rr,
             simulated_pnl=simulated_pnl,
             signals=signals,
+            trail_profits=trail_profits,
         )

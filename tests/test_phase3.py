@@ -223,27 +223,29 @@ def test_strategy_bearish_triggers_sell_breakdown(tmp_path: Path) -> None:
 
 
 def test_strategy_respects_min_and_max_stock_price_filter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    for var in ("MIN_STOCK_PRICE", "MAX_STOCK_PRICE", "MAX_CAPITAL_PER_TRADE"):
+    for var in ("MIN_STOCK_PRICE", "MAX_STOCK_PRICE", "MAX_CAPITAL_PER_TRADE", "DAILY_MAX_LOSS_R", "MAX_TRADES_PER_DAY", "MAX_OPEN_TRADES", "MAX_SECTOR_POSITIONS"):
         monkeypatch.delenv(var, raising=False)
     empty_env = tmp_path / ".env"
     empty_env.write_text("", encoding="utf-8")
 
     env_settings = Settings.from_env(env_path=empty_env)
-    assert env_settings.min_stock_price == 0.0
-    assert env_settings.max_stock_price == 2000.0
+    assert env_settings.min_stock_price == 100.0
+    assert env_settings.max_stock_price == 5000.0
     assert env_settings.max_capital_per_trade == 2000.0
+    assert env_settings.daily_max_loss_r == 0.0
+    assert env_settings.max_trades_per_day == 0
 
     watchlist = {"RELIANCE": WatchlistItem("RELIANCE", "BULLISH", 0.90, 0.85, "Catalyst")}
     strategy = IntradayStrategy(settings=env_settings, watchlist=watchlist)
-    # 2530.0 exceeds 2000 max_stock_price
-    ev_too_high = strategy.evaluate_symbol("RELIANCE", _make_5m_bars(breakout_close=2530.0, breakout_volume=25000.0))
+    # 5230.0 exceeds 5000 max_stock_price
+    df_high = _make_5m_bars(breakout_close=2530.0, breakout_volume=25000.0) + 2700.0
+    df_high["volume"] = _make_5m_bars(breakout_close=2530.0, breakout_volume=25000.0)["volume"]
+    ev_too_high = strategy.evaluate_symbol("RELIANCE", df_high)
     assert ev_too_high.triggered is False
     assert "outside configured filter" in ev_too_high.reason
 
-    # 430.0 fits inside 0–2000
-    df_430 = _make_5m_bars(breakout_close=2530.0, breakout_volume=25000.0) - 2100.0
-    df_430["volume"] = _make_5m_bars(breakout_close=2530.0, breakout_volume=25000.0)["volume"]
-    ev_ok = strategy.evaluate_symbol("RELIANCE", df_430)
+    # 2530.0 fits inside 100–5000
+    ev_ok = strategy.evaluate_symbol("RELIANCE", _make_5m_bars(breakout_close=2530.0, breakout_volume=25000.0))
     assert ev_ok.triggered is True
 
 

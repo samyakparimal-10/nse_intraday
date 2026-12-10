@@ -1017,6 +1017,7 @@
           <select id="statusFilter" class="select-pill">
             <option value="ALL">All Statuses</option>
             <option value="TARGET_HIT">TARGET_HIT</option>
+            <option value="TRAIL_PROFIT">TRAIL_PROFIT</option>
             <option value="SL_HIT">SL_HIT</option>
             <option value="EXPIRED">EXPIRED</option>
             <option value="OPEN">OPEN</option>
@@ -1204,7 +1205,7 @@
     }
 
     function statusBadgeClass(status) {
-      if (status === "TARGET_HIT" || status === "BULLISH") return "badge badge-green";
+      if (status === "TARGET_HIT" || status === "TRAIL_PROFIT" || status === "BULLISH") return "badge badge-green";
       if (status === "SL_HIT" || status === "BEARISH") return "badge badge-red";
       if (status === "EXPIRED") return "badge badge-indigo";
       return "badge badge-warn";
@@ -1363,10 +1364,11 @@
     function renderOverview() {
       const signals = getFilteredSignals(false);
       const targets = signals.filter((s) => s.status === "TARGET_HIT").length;
+      const trails = signals.filter((s) => s.status === "TRAIL_PROFIT").length;
       const sls = signals.filter((s) => s.status === "SL_HIT").length;
       const expiredOrOpen = signals.filter((s) => s.status === "EXPIRED" || s.status === "OPEN").length;
-      const decided = targets + sls;
-      const winRate = decided > 0 ? (targets / decided) * 100 : 0;
+      const decided = targets + trails + sls;
+      const winRate = decided > 0 ? ((targets + trails) / decided) * 100 : 0;
 
       const resolved = signals.filter((s) => s.status !== "OPEN" && s.r_multiple !== null);
       const avgRr = resolved.length
@@ -1389,7 +1391,7 @@
       document.getElementById("heroCaption").textContent =
         `${signals.length} trades • ${winRate.toFixed(1)}% win rate`;
 
-      document.getElementById("statTargets").textContent = String(targets);
+      document.getElementById("statTargets").textContent = String(targets + trails);
       document.getElementById("statSls").textContent = String(sls);
       document.getElementById("statExpired").textContent = String(expiredOrOpen);
       document.getElementById("avgRrBadge").textContent = `Avg ${avgRr >= 0 ? "+" : ""}${avgRr.toFixed(2)}R`;

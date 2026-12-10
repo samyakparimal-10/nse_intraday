@@ -27,7 +27,7 @@ from core.strategy import (
     WatchlistItem,
     evaluate_nifty_regime,
 )
-from core.tracker import STATUS_SL_HIT, SignalTracker
+from core.tracker import STATUS_SL_HIT, STATUS_TRAIL_PROFIT, SignalTracker
 from core.universe import get_symbol_sector, is_liquid_nse_symbol
 from main import TradingBotOrchestrator
 
@@ -229,31 +229,66 @@ def test_net_cost_pnl_breakeven_lock_and_trail_execution(tmp_path: Path) -> None
     sig = bot.tracker.log_signal(plan)
     assert sig is not None
 
-    # Price hits +1.1R (1011.0) -> triggers Breakeven Lock (~1000.70) & sends Telegram trail alert
-    ts1 = plan.timestamp + timedelta(minutes=1)
-    bot.handle_closed_candle(Candle("NSE|1", "NSE", "1", "INFY", "1m", ts1, 1002.0, 1011.5, 1001.0, 1010.0, 500.0, 5))
+    # Price hits +1.1R (1011.0) -> still below +1.30R, so NO premature breakeven choke yet!
+    ts0 = plan.timestamp + timedelta(minutes=1)
+    bot.handle_closed_candle(Candle("NSE|1", "NSE", "1", "INFY", "1m", ts0, 1002.0, 1011.5, 1001.0, 1010.0, 500.0, 5))
+    notifier.send_trail_alert.assert_not_called()
+
+    # Price hits +1.35R (1013.5) -> triggers Breakeven Lock (~1000.70) & sends Telegram trail alert
+    ts1 = plan.timestamp + timedelta(minutes=2)
+    bot.handle_closed_candle(Candle("NSE|1", "NSE", "1", "INFY", "1m", ts1, 1010.0, 1013.5, 1009.0, 1012.5, 500.0, 5))
     notifier.send_trail_alert.assert_called_once()
     trail_sig_1, label_1 = notifier.send_trail_alert.call_args.args
     assert "Breakeven Lock" in label_1
     assert trail_sig_1.stop_loss >= 1000.0
 
-    # Price reaches +1.6R (1016.0) -> trails SL to +0.75R (1007.50)
-    ts2 = plan.timestamp + timedelta(minutes=2)
-    bot.handle_closed_candle(Candle("NSE|1", "NSE", "1", "INFY", "1m", ts2, 1010.0, 1016.0, 1009.0, 1015.0, 500.0, 5))
+    # Price reaches +1.70R (1017.0) -> trails SL to +0.75R (1007.50)
+    ts2 = plan.timestamp + timedelta(minutes=3)
+    bot.handle_closed_candle(Candle("NSE|1", "NSE", "1", "INFY", "1m", ts2, 1012.5, 1017.0, 1012.0, 1016.0, 500.0, 5))
     assert notifier.send_trail_alert.call_count == 2
     trail_sig_2, label_2 = notifier.send_trail_alert.call_args.args
     assert "+0.75R Trail Lock" in label_2
     assert trail_sig_2.stop_loss == 1007.5
 
-    # Price pulls back to 1007.0 -> exits at locked +0.75R SL net of 0.07% costs
-    ts3 = plan.timestamp + timedelta(minutes=3)
-    bot.handle_closed_candle(Candle("NSE|1", "NSE", "1", "INFY", "1m", ts3, 1014.0, 1014.0, 1007.0, 1008.0, 500.0, 5))
+    # Price pulls back to 1007.0 -> exits as TRAIL_PROFIT (not SL_HIT) net of 0.07% costs
+    ts3 = plan.timestamp + timedelta(minutes=4)
+    bot.handle_closed_candle(Candle("NSE|1", "NSE", "1", "INFY", "1m", ts3, 1015.0, 1015.0, 1007.0, 1008.0, 500.0, 5))
     closed = bot.tracker.get_signals_for_date("2026-12-09")[0]
-    assert closed.status == STATUS_SL_HIT
+    assert closed.status == STATUS_TRAIL_PROFIT
     assert closed.exit_price == 1007.5
     assert closed.pnl_per_share == 6.80  # 7.50 gross - 0.70 cost (1003.75 * 0.0007)
     assert closed.simulated_pnl == 68.0
     assert "Trail Protected" in format_outcome_alert(closed)
+    report = bot.tracker.generate_daily_report("2026-12-09")
+    assert report.trail_profits == 1
+    assert report.sl_hits == 0
+    assert report.win_rate_pct == 100.0
+
+    # Verify ORB_BREAKOUT also enforces >= 0.55% minimum SL floor on narrow ATR bars
+    empty_kb = tmp_path / "empty_orb.md"
+    empty_kb.write_text("", encoding="utf-8")
+    orb_rows = []
+    t_orb = datetime(2026, 9, 1, 9, 15, tzinfo=IST)
+    for b in range(25):
+        ts_b = t_orb + timedelta(minutes=5 * b)
+        c = 1000.0 + (0.05 * b if b < 24 else 2.5)
+        orb_rows.append({
+            "timestamp": ts_b,
+            "open": c - 0.1,
+            "high": c + 0.1,
+            "low": c - 0.2,
+            "close": c,
+            "volume": 30000.0 if b == 24 else 10000.0,
+        })
+    strat_orb = IntradayStrategy(
+        settings=Settings(knowledge_base_path=empty_kb, strategy_mode="strict", max_stock_price=5000.0),
+        watchlist={"TCS": WatchlistItem("TCS", "BULLISH", 0.9, 0.9, "News")},
+    )
+    ev_orb = strat_orb.evaluate_symbol("TCS", pd.DataFrame(orb_rows).set_index("timestamp"))
+    assert ev_orb.triggered is True and ev_orb.signal is not None
+    assert ev_orb.signal.setup_type == "ORB_BREAKOUT"
+    assert ev_orb.signal.suggested_stop_loss is not None
+    assert (ev_orb.signal.entry_price - ev_orb.signal.suggested_stop_loss) / ev_orb.signal.entry_price >= 0.0054
 
 
 def test_walk_forward_and_2x_slippage_stress_gate() -> None:

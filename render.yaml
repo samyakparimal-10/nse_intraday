@@ -33,7 +33,7 @@ services:
       - key: MIN_STOCK_PRICE
         value: "100"
       - key: MAX_STOCK_PRICE
-        value: "3500"
+        value: "5000"
       - key: MAX_CAPITAL_PER_TRADE
         value: "2000"
       - key: INTRADAY_LEVERAGE
@@ -41,13 +41,13 @@ services:
       - key: RISK_PER_TRADE_INR
         value: "150"
       - key: MAX_TRADES_PER_DAY
-        value: "4"
+        value: "0"
       - key: MAX_OPEN_TRADES
-        value: "2"
+        value: "0"
       - key: DAILY_MAX_LOSS_R
         value: "0"
       - key: MAX_SECTOR_POSITIONS
-        value: "2"
+        value: "0"
       - key: NIFTY_REGIME_FILTER
         value: "true"
       - key: LIQUID_UNIVERSE_ONLY

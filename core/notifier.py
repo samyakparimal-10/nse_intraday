@@ -22,6 +22,7 @@ from core.tracker import (
     STATUS_EXPIRED,
     STATUS_SL_HIT,
     STATUS_TARGET_HIT,
+    STATUS_TRAIL_PROFIT,
     DailyReport,
     TrackedSignal,
 )
@@ -144,14 +145,15 @@ def format_trail_alert(signal: TrackedSignal, stage_label: str) -> str:
 
 
 def format_outcome_alert(signal: TrackedSignal) -> str:
-    """Format a TARGET_HIT / SL_HIT / EXPIRED transition notification."""
+    """Format a TARGET_HIT / TRAIL_PROFIT / SL_HIT / EXPIRED transition notification."""
     icons = {
         STATUS_TARGET_HIT: "✅",
+        STATUS_TRAIL_PROFIT: "🛡️",
         STATUS_SL_HIT: "🛑",
         STATUS_EXPIRED: "⏰",
     }
     r_val = signal.r_multiple if signal.r_multiple is not None else 0.0
-    if signal.status == STATUS_SL_HIT and r_val >= 0:
+    if signal.status == STATUS_TRAIL_PROFIT or (signal.status == STATUS_SL_HIT and r_val >= 0):
         icon = "🛡️"
         status_label = f"{signal.status} (Trail Protected)"
     else:
@@ -175,7 +177,7 @@ def format_eod_scorecard(report: DailyReport) -> str:
         f"{header_icon} <b>NSE INTRADAY EOD SCORECARD — {html.escape(report.date_ist)}</b>",
         "",
         f"• <b>Total Signals:</b> {report.total_signals}",
-        f"• <b>Target Hit:</b> {report.target_hits} | <b>SL Hit:</b> {report.sl_hits} | <b>Expired:</b> {report.expired}",
+        f"• <b>Target Hit:</b> {report.target_hits} | <b>Trail Locked:</b> {report.trail_profits} | <b>SL Hit:</b> {report.sl_hits} | <b>Expired:</b> {report.expired}",
         f"• <b>Win Rate:</b> {report.win_rate_pct:.1f}%",
         f"• <b>Avg R:R:</b> {report.avg_rr:+.2f}R",
         f"• <b>Simulated PnL:</b> <b>{_format_inr(report.simulated_pnl)}</b>",
@@ -186,6 +188,7 @@ def format_eod_scorecard(report: DailyReport) -> str:
         lines.append("<b>Signal Breakdown:</b>")
         icons = {
             STATUS_TARGET_HIT: "✅",
+            STATUS_TRAIL_PROFIT: "🛡️",
             STATUS_SL_HIT: "🛑",
             STATUS_EXPIRED: "⏰",
         }
