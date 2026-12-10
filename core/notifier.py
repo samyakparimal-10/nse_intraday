@@ -93,28 +93,38 @@ def format_trade_card(
     qty_line = ""
     if max_capital > 0 and plan.entry_price > 0:
         eff_risk = risk_per_trade
-        sizing = compute_position_sizing(
-            entry_price=plan.entry_price,
-            risk_per_share=plan.risk_per_share,
-            max_capital_per_trade=max_capital,
-            intraday_leverage=leverage,
-            risk_per_trade_inr=eff_risk,
-        )
-        if sizing.qty >= 1:
+        if plan.margin_used > 0 and plan.suggested_qty >= 1:
+            qty = int(plan.suggested_qty)
+            risk_inr = float(plan.risk_inr)
+            margin_used = float(plan.margin_used)
+            rejected_reason = ""
+        else:
+            sizing = compute_position_sizing(
+                entry_price=plan.entry_price,
+                risk_per_share=plan.risk_per_share,
+                max_capital_per_trade=max_capital,
+                intraday_leverage=leverage,
+                risk_per_trade_inr=eff_risk,
+            )
+            qty = sizing.qty
+            risk_inr = sizing.risk_inr
+            margin_used = sizing.margin_used
+            rejected_reason = sizing.rejected_reason
+        if qty >= 1:
             if eff_risk > 0:
                 qty_line = (
                     f"• <b>Intraday Qty ({leverage:g}x on ₹{max_capital:,.0f} | Max Risk ₹{eff_risk:,.0f}):</b> "
-                    f"{sizing.qty} share(s) (Risk: ~₹{sizing.risk_inr:,.2f} | Margin: ~₹{sizing.margin_used:,.2f})\n"
+                    f"{qty} share(s) (Risk: ~₹{risk_inr:,.2f} | Margin: ~₹{margin_used:,.2f})\n"
                 )
             else:
                 qty_line = (
                     f"• <b>Intraday Qty ({leverage:g}x on ₹{max_capital:,.0f}):</b> "
-                    f"{sizing.qty} share(s) (Margin: ~₹{sizing.margin_used:,.2f})\n"
+                    f"{qty} share(s) (Margin: ~₹{margin_used:,.2f})\n"
                 )
         else:
             qty_line = (
                 f"• <b>Intraday Qty ({leverage:g}x on ₹{max_capital:,.0f}):</b> "
-                f"0 shares ({html.escape(sizing.rejected_reason or 'exceeds budget')})\n"
+                f"0 shares ({html.escape(rejected_reason or 'exceeds budget')})\n"
             )
 
     return (

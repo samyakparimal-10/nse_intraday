@@ -488,8 +488,19 @@ def test_shoonya_exact_charges_exclude_metals_and_env_defaults(tmp_path: Path, m
     assert ev_m.triggered is False
     assert "excluded sector" in ev_m.reason.lower()
 
-    # 4. System defaults from empty env match Decisions 1-3 + Shoonya fees
-    for var in ("ENABLE_BREAKEVEN_LOCK", "USE_SHOONYA_CHARGES", "EXCLUDE_SECTORS", "LIVE_COST_PCT"):
+    # 4. System defaults from empty env match Decisions 1-3 + Shoonya fees + Option J allocation
+    for var in (
+        "ENABLE_BREAKEVEN_LOCK",
+        "USE_SHOONYA_CHARGES",
+        "EXCLUDE_SECTORS",
+        "LIVE_COST_PCT",
+        "RISK_PER_TRADE_INR",
+        "MAX_OPEN_TRADES",
+        "DEFAULT_SLOT_ALLOC_PCT",
+        "ICT_SLOT_ALLOC_PCT",
+        "MIN_ORDER_VALUE_INR",
+        "ENFORCE_WALLET_CASH_CAP",
+    ):
         monkeypatch.delenv(var, raising=False)
     empty_env = tmp_path / ".env"
     empty_env.write_text("", encoding="utf-8")
@@ -498,3 +509,99 @@ def test_shoonya_exact_charges_exclude_metals_and_env_defaults(tmp_path: Path, m
     assert env_s.use_shoonya_charges is True
     assert env_s.exclude_sectors == ("METALS_MINING",)
     assert env_s.live_cost_pct == 0.0002
+    assert env_s.risk_per_trade_inr == 120.0
+    assert env_s.max_open_trades == 2
+    assert env_s.default_slot_alloc_pct == 0.50
+    assert env_s.ict_slot_alloc_pct == 0.75
+    assert env_s.min_order_value_inr == 2000.0
+    assert env_s.enforce_wallet_cash_cap is True
+
+
+def test_option_j_priority_tiered_two_slot_allocation_and_free_cash(tmp_path: Path) -> None:
+    db_path = tmp_path / "opt_j.db"
+    dedup_path = tmp_path / "opt_j_dedup.json"
+    settings = Settings(
+        signals_db_path=db_path,
+        dedup_cache_path=dedup_path,
+        max_capital_per_trade=2000.0,
+        intraday_leverage=5.0,
+        risk_per_trade_inr=120.0,
+        max_open_trades=2,
+        default_slot_alloc_pct=0.50,
+        ict_slot_alloc_pct=0.75,
+        min_order_value_inr=2000.0,
+        enforce_wallet_cash_cap=True,
+    )
+    rm = RiskManager(settings=settings, dedup_cache_path=dedup_path, signals_db_path=db_path)
+    tracker = SignalTracker(db_path=db_path, settings=settings)
+
+    # 1. ICT signal gets 75% of ₹2,000 = ₹1,500 margin (₹7,500 MIS) -> 7 shares @ ₹1,000
+    p_ict = rm.evaluate_and_register(
+        _make_signal("INFY", entry=1000.0, sl=990.0, tgt=1020.0, setup_type="KB_STRATEGY_13_ICT_EXTERNAL_L")
+    )
+    assert p_ict is not None
+    assert p_ict.suggested_qty == 7
+    assert p_ict.margin_used == 1400.0
+    sig1 = tracker.log_signal(p_ict)
+    assert sig1 is not None and sig1.simulated_qty == 7
+    card1 = format_trade_card(p_ict, signal_id=sig1.id, max_capital=2000.0, leverage=5.0, risk_per_trade=120.0)
+    assert "7 share(s)" in card1 and "Margin: ~₹1,400.00" in card1
+
+    # 2. Second concurrent OB/FVG signal only has remaining ₹600 free margin (₹3,000 MIS) -> 3 shares @ ₹1,000
+    p_ob = rm.evaluate_and_register(
+        _make_signal("TCS", entry=1000.0, sl=990.0, tgt=1020.0, minute_offset=5, setup_type="KB_STRATEGY_14_SMC_EQHL_OB_F")
+    )
+    assert p_ob is not None
+    assert p_ob.suggested_qty == 3
+    assert p_ob.margin_used == 600.0
+    sig2 = tracker.log_signal(p_ob)
+    assert sig2 is not None and sig2.simulated_qty == 3
+
+    # 3. Third concurrent signal blocked by MAX_OPEN_TRADES=2
+    p_third = rm.evaluate_and_register(
+        _make_signal("BEL", entry=400.0, sl=396.0, tgt=408.0, minute_offset=10, setup_type="KB_STRATEGY_14_SMC_EQHL_OB_F")
+    )
+    assert p_third is None
+    assert "Max concurrent open trades" in rm.last_block_reason
+
+    # 4. Separate wallet check: OB/FVG first signal alone is capped at 50% (₹1,000 = ₹5,000 MIS -> 5 shares)
+    db2 = tmp_path / "opt_j2.db"
+    s2 = Settings(
+        signals_db_path=db2,
+        dedup_cache_path=tmp_path / "d2.json",
+        max_capital_per_trade=2000.0,
+        intraday_leverage=5.0,
+        risk_per_trade_inr=120.0,
+        max_open_trades=2,
+        default_slot_alloc_pct=0.50,
+        ict_slot_alloc_pct=0.75,
+        min_order_value_inr=2000.0,
+        enforce_wallet_cash_cap=True,
+    )
+    rm2 = RiskManager(settings=s2, dedup_cache_path=tmp_path / "d2.json", signals_db_path=db2)
+    tracker2 = SignalTracker(db_path=db2, settings=s2)
+    p_ob_first = rm2.evaluate_and_register(
+        _make_signal("WIPRO", entry=500.0, sl=495.0, tgt=510.0, setup_type="KB_STRATEGY_14_SMC_EQHL_OB_F")
+    )
+    assert p_ob_first is not None
+    assert p_ob_first.suggested_qty == 10  # ₹5,000 MIS / ₹500
+    assert p_ob_first.margin_used == 1000.0
+    assert tracker2.log_signal(p_ob_first) is not None
+
+    # 5. Micro order < MIN_ORDER_VALUE_INR=2000 rejected cleanly
+    s3 = Settings(
+        signals_db_path=db2,
+        dedup_cache_path=tmp_path / "d3.json",
+        max_capital_per_trade=2000.0,
+        intraday_leverage=5.0,
+        risk_per_trade_inr=120.0,
+        max_open_trades=3,
+        default_slot_alloc_pct=0.15,  # ₹300 margin = ₹1,500 MIS < ₹2,000 min_order_value_inr
+        min_order_value_inr=2000.0,
+    )
+    rm3 = RiskManager(settings=s3, dedup_cache_path=tmp_path / "d3.json", signals_db_path=db2)
+    p_micro = rm3.evaluate_and_register(
+        _make_signal("HCLTECH", entry=1400.0, sl=1390.0, tgt=1420.0, setup_type="KB_STRATEGY_14_SMC_EQHL_OB_F")
+    )
+    assert p_micro is None
+    assert "below min allocation" in rm3.last_block_reason

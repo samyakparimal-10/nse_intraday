@@ -217,7 +217,11 @@ class SignalTracker:
         """Persist a new TradePlan as OPEN. Returns None if duplicate for (symbol, date_ist)."""
         sig_ts = _ensure_ist(plan.timestamp).isoformat(timespec="seconds")
         now_str = datetime.now(IST).isoformat(timespec="seconds")
-        sim_qty = self._compute_simulated_qty(plan.entry_price, plan.risk_per_share)
+        sim_qty = (
+            int(plan.suggested_qty)
+            if (self.simulated_risk_per_trade is None and plan.margin_used > 0 and plan.suggested_qty >= 1)
+            else self._compute_simulated_qty(plan.entry_price, plan.risk_per_share)
+        )
 
         row = self._db.insert_signal(
             (

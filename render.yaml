@@ -39,15 +39,23 @@ services:
       - key: INTRADAY_LEVERAGE
         value: "5"
       - key: RISK_PER_TRADE_INR
-        value: "150"
+        value: "120"
       - key: MAX_TRADES_PER_DAY
         value: "0"
       - key: MAX_OPEN_TRADES
-        value: "0"
+        value: "2"
       - key: DAILY_MAX_LOSS_R
         value: "0"
       - key: MAX_SECTOR_POSITIONS
         value: "0"
+      - key: DEFAULT_SLOT_ALLOC_PCT
+        value: "0.50"
+      - key: ICT_SLOT_ALLOC_PCT
+        value: "0.75"
+      - key: MIN_ORDER_VALUE_INR
+        value: "2000"
+      - key: ENFORCE_WALLET_CASH_CAP
+        value: "true"
       - key: NIFTY_REGIME_FILTER
         value: "true"
       - key: LIQUID_UNIVERSE_ONLY

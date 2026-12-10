@@ -378,7 +378,7 @@ class TradingBotOrchestrator:
     def start_market_feed(self, connect_timeout: float = 15.0) -> bool:
         """Authenticate Shoonya OAuth, warm up 5m bars, filter by price, and open WebSocket feed."""
         logger.info(
-            "Bot Config: mode=%s pure_smc=%s | price=₹%.0f–₹%.0f | risk=₹%.0f | cap_day=%s open=%s sector=%s daily_loss_R=%s | nifty_regime=%s liquid_only=%s excl_sectors=%s be_lock=%s shoonya_fees=%s",
+            "Bot Config: mode=%s pure_smc=%s | price=₹%.0f–₹%.0f | risk=₹%.0f | cap_day=%s open=%s sector=%s daily_loss_R=%s | slots=ict:%.0f%%/def:%.0f%% min_ord=₹%.0f cash_cap=%s | nifty_regime=%s liquid_only=%s excl_sectors=%s be_lock=%s shoonya_fees=%s",
             self.settings.strategy_mode,
             self.settings.pure_smc_only,
             self.settings.min_stock_price,
@@ -388,6 +388,10 @@ class TradingBotOrchestrator:
             self.settings.max_open_trades or "OFF",
             self.settings.max_sector_positions or "OFF",
             self.settings.daily_max_loss_r or "OFF",
+            self.settings.ict_slot_alloc_pct * 100.0,
+            self.settings.default_slot_alloc_pct * 100.0,
+            self.settings.min_order_value_inr,
+            self.settings.enforce_wallet_cash_cap,
             self.settings.nifty_regime_filter,
             self.settings.liquid_universe_only,
             ",".join(self.settings.exclude_sectors) or "NONE",
