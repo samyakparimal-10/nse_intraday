@@ -55,8 +55,12 @@ services:
       - key: PURE_SMC_ONLY
         value: "true"
       - key: ENABLE_BREAKEVEN_LOCK
-        value: "true"
+        value: "false"
       - key: LIVE_COST_PCT
-        value: "0.0007"
+        value: "0.0002"
+      - key: USE_SHOONYA_CHARGES
+        value: "true"
+      - key: EXCLUDE_SECTORS
+        value: "METALS_MINING"
       - key: STOCK_STALE_MINUTES
         value: "60"

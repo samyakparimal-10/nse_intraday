@@ -27,7 +27,14 @@ from core.strategy import (
     WatchlistItem,
     evaluate_nifty_regime,
 )
-from core.tracker import STATUS_SL_HIT, STATUS_TRAIL_PROFIT, SignalTracker
+from core.tracker import (
+    STATUS_SL_HIT,
+    STATUS_TARGET_HIT,
+    STATUS_TRAIL_PROFIT,
+    SignalTracker,
+    compute_shoonya_charge_breakdown,
+    compute_shoonya_intraday_charges,
+)
 from core.universe import get_symbol_sector, is_liquid_nse_symbol
 from main import TradingBotOrchestrator
 
@@ -317,12 +324,11 @@ def test_walk_forward_and_2x_slippage_stress_gate() -> None:
     _, _, _, thin_stress_pf = evaluate_walk_forward_and_stress(thin_trades)
     assert thin_stress_pf == 0.0
 
-    # Existing verified KB parses cleanly with pure SMC + Price Action only (Strategies 01, 12, 13, 14)
+    # Existing verified KB parses cleanly with pure SMC/ICT Liquidity only (Strategies 12, 13, 14)
     if DEFAULT_KB_MD_PATH.exists():
         kb = load_kb_strategies(DEFAULT_KB_MD_PATH, status_filter="VERIFIED")
         rule_kinds = {s.rule_kind for s in kb}
         assert rule_kinds == {
-            "double_inverted_hammer",
             "smc_liquidity_sweep",
             "ict_external_liquidity",
             "smc_eqhl_ob_fvg",
@@ -430,3 +436,65 @@ def test_pure_smc_only_blocks_orb_vwap_and_triggers_strategy_14(tmp_path: Path) 
     assert ev_s14.signal.direction == "BUY"
     assert ev_s14.signal.setup_type.startswith("KB_STRATEGY_14")
     assert "EQL" in ev_s14.signal.catalyst
+
+
+def test_shoonya_exact_charges_exclude_metals_and_env_defaults(tmp_path: Path, monkeypatch) -> None:
+    # 1. Exact Shoonya MIS fee breakdown on ₹10,000 order value each side:
+    #    Brokerage = min(3.0, 5.0) * 2 = 6.00; STT = 2.50; NSE+IPFT = 0.61; SEBI = 0.02; Stamp = 0.30; GST = 18%(6.63)=1.19 -> 10.63
+    bd = compute_shoonya_charge_breakdown(1000.0, 1000.0, 10, "BUY")
+    assert bd["brokerage"] == 6.00
+    assert bd["stt"] == 2.50
+    assert bd["stamp"] == 0.30
+    assert bd["total"] == compute_shoonya_intraday_charges(1000.0, 1000.0, 10, "BUY")
+    assert 10.5 <= bd["total"] <= 10.8
+
+    # High notional ₹50,000 order value hits ₹5/order brokerage cap (₹10 total before taxes)
+    bd_cap = compute_shoonya_charge_breakdown(2500.0, 2500.0, 20, "BUY")
+    assert bd_cap["brokerage"] == 10.0
+
+    # 2. SignalTracker deducts Shoonya fees + slippage cleanly on TARGET_HIT
+    db_path = tmp_path / "shoonya_fees.db"
+    st = Settings(
+        signals_db_path=db_path,
+        dedup_cache_path=tmp_path / "d.json",
+        use_shoonya_charges=True,
+        live_cost_pct=0.0002,
+        enable_breakeven_lock=False,
+    )
+    rm = RiskManager(settings=st, dedup_cache_path=tmp_path / "d.json", signals_db_path=db_path)
+    tracker = SignalTracker(db_path=db_path, settings=st)
+    plan = rm.evaluate_and_register(_make_signal("INFY", entry=1000.0, sl=990.0, tgt=1020.0))
+    assert plan is not None
+    tracker.log_signal(plan)
+    closed = tracker.on_candle("INFY", high=1021.0, low=999.0, close=1020.0, timestamp=plan.timestamp + timedelta(minutes=5))[0]
+    assert closed.status == STATUS_TARGET_HIT
+    # Gross = +200.00 (10 * 20), minus ~10.72 Shoonya charges - ~2.02 slippage -> ~₹187 net
+    assert 185.0 <= float(closed.simulated_pnl or 0.0) <= 190.0
+
+    # 3. Exclude METALS_MINING in premarket & strategy evaluation
+    mentions = [
+        StockMention("TATASTEEL", "BULLISH", 0.95, "Metals", ["ET"]),
+        StockMention("COALINDIA", "BULLISH", 0.90, "Mining", ["ET"]),
+        StockMention("INFY", "BULLISH", 0.85, "IT", ["ET"]),
+    ]
+    kept = rank_watchlist(mentions, top_n=10, liquid_only=True, exclude_sectors=("METALS_MINING",))
+    assert [k.symbol for k in kept] == ["INFY"]
+
+    strat_excl = IntradayStrategy(
+        settings=Settings(exclude_sectors=("METALS_MINING",), pure_smc_only=True),
+        watchlist={"TATASTEEL": WatchlistItem("TATASTEEL", "BULLISH", 0.9, 0.9, "Metals")},
+    )
+    ev_m = strat_excl.evaluate_symbol("TATASTEEL", pd.DataFrame([{"timestamp": datetime(2026, 12, 9, 9, 30, tzinfo=IST), "open": 150, "high": 152, "low": 149, "close": 151, "volume": 1000}] * 25).set_index("timestamp"))
+    assert ev_m.triggered is False
+    assert "excluded sector" in ev_m.reason.lower()
+
+    # 4. System defaults from empty env match Decisions 1-3 + Shoonya fees
+    for var in ("ENABLE_BREAKEVEN_LOCK", "USE_SHOONYA_CHARGES", "EXCLUDE_SECTORS", "LIVE_COST_PCT"):
+        monkeypatch.delenv(var, raising=False)
+    empty_env = tmp_path / ".env"
+    empty_env.write_text("", encoding="utf-8")
+    env_s = Settings.from_env(env_path=empty_env)
+    assert env_s.enable_breakeven_lock is False
+    assert env_s.use_shoonya_charges is True
+    assert env_s.exclude_sectors == ("METALS_MINING",)
+    assert env_s.live_cost_pct == 0.0002

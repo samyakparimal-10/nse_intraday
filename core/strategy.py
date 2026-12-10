@@ -21,6 +21,7 @@ import numpy as np
 import pandas as pd
 
 from config.settings import IST, Settings
+from core.universe import get_symbol_sector
 
 logger = logging.getLogger(__name__)
 
@@ -495,6 +496,12 @@ class IntradayStrategy:
     ) -> StrategyEvaluation:
         """Evaluate completed 5m candles for a single NSE equity symbol."""
         sym = symbol.strip().upper().removesuffix("-EQ")
+        if self.settings.exclude_sectors and get_symbol_sector(sym) in self.settings.exclude_sectors:
+            return StrategyEvaluation(
+                symbol=sym,
+                triggered=False,
+                reason=f"{sym} belongs to excluded sector ({get_symbol_sector(sym)}).",
+            )
         bias = watchlist_item or self._watchlist.get(sym)
         if bias is None:
             return StrategyEvaluation(

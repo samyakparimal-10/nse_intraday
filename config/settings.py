@@ -73,6 +73,8 @@ class Settings:
     pure_smc_only: bool = False
     enable_breakeven_lock: bool = False
     live_cost_pct: float = 0.0
+    use_shoonya_charges: bool = False
+    exclude_sectors: tuple[str, ...] = ()
 
     # Market hours (IST)
     market_open: time = MARKET_OPEN_TIME
@@ -107,6 +109,12 @@ class Settings:
             nifty_regime_filter=_env_bool("NIFTY_REGIME_FILTER", True),
             liquid_universe_only=_env_bool("LIQUID_UNIVERSE_ONLY", True),
             pure_smc_only=_env_bool("PURE_SMC_ONLY", True),
-            enable_breakeven_lock=_env_bool("ENABLE_BREAKEVEN_LOCK", True),
-            live_cost_pct=float(os.getenv("LIVE_COST_PCT", "0.0007")),
+            enable_breakeven_lock=_env_bool("ENABLE_BREAKEVEN_LOCK", False),
+            live_cost_pct=float(os.getenv("LIVE_COST_PCT", "0.0002")),
+            use_shoonya_charges=_env_bool("USE_SHOONYA_CHARGES", True),
+            exclude_sectors=tuple(
+                s.strip().upper()
+                for s in os.getenv("EXCLUDE_SECTORS", "METALS_MINING").split(",")
+                if s.strip()
+            ),
         )

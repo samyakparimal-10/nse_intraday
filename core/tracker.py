@@ -79,6 +79,66 @@ def _ensure_ist(ts: datetime) -> datetime:
     return ts.astimezone(IST) if ts.tzinfo else ts.replace(tzinfo=IST)
 
 
+def compute_shoonya_charge_breakdown(
+    entry_price: float,
+    exit_price: float,
+    qty: int,
+    direction: str = "BUY",
+) -> dict[str, float]:
+    """Compute exact Shoonya NSE Equity Intraday (MIS) brokerage + statutory charges.
+
+    Matches Shoonya's retail tariff:
+      - Brokerage: 0.03% of order value or ₹5 per executed order, whichever is lower (buy + sell = 2 orders)
+      - STT: 0.025% on sell-side turnover
+      - NSE Exchange + IPFT: 0.00307% on total turnover (0.00297% txn + 0.0001% IPFT)
+      - SEBI Turnover Fee: ₹10 per crore (0.0001%) on total turnover
+      - Stamp Duty: 0.003% on buy-side turnover
+      - GST: 18% on (brokerage + NSE/IPFT + SEBI)
+    """
+    eff_qty = max(1, int(qty))
+    dir_norm = (direction or "BUY").strip().upper()
+    if dir_norm == "BUY":
+        buy_val = max(0.0, float(entry_price)) * eff_qty
+        sell_val = max(0.0, float(exit_price)) * eff_qty
+    else:
+        sell_val = max(0.0, float(entry_price)) * eff_qty
+        buy_val = max(0.0, float(exit_price)) * eff_qty
+
+    turnover = buy_val + sell_val
+    brokerage = min(buy_val * 0.0003, 5.0) + min(sell_val * 0.0003, 5.0)
+    stt = sell_val * 0.00025
+    exchange_ipft = turnover * 0.0000307
+    sebi = turnover * 0.000001
+    stamp = buy_val * 0.00003
+    gst = 0.18 * (brokerage + exchange_ipft + sebi)
+    total = brokerage + stt + exchange_ipft + sebi + stamp + gst
+    return {
+        "turnover": round(turnover, 2),
+        "brokerage": round(brokerage, 2),
+        "stt": round(stt, 2),
+        "exchange_ipft": round(exchange_ipft, 2),
+        "sebi": round(sebi, 2),
+        "stamp": round(stamp, 2),
+        "gst": round(gst, 2),
+        "total": round(total, 2),
+    }
+
+
+def compute_shoonya_intraday_charges(
+    entry_price: float,
+    exit_price: float,
+    qty: int,
+    direction: str = "BUY",
+) -> float:
+    """Return total round-trip Shoonya NSE intraday MIS brokerage and statutory fees in INR."""
+    return compute_shoonya_charge_breakdown(
+        entry_price=entry_price,
+        exit_price=exit_price,
+        qty=qty,
+        direction=direction,
+    )["total"]
+
+
 class SignalTracker:
     """SQLite-backed signal lifecycle and accuracy tracker."""
 
@@ -211,12 +271,19 @@ class SignalTracker:
         exit_time_ist: datetime,
     ) -> TrackedSignal:
         sign = 1.0 if sig.direction == "BUY" else -1.0
+        eff_qty = max(1, int(sig.simulated_qty))
         gross_pnl_per_share = sign * (exit_price - sig.entry_price)
         avg_px = (sig.entry_price + exit_price) * 0.5
-        cost_per_share = avg_px * max(0.0, float(self.settings.live_cost_pct))
-        pnl_per_share = round(gross_pnl_per_share - cost_per_share, 2)
+        slippage_per_share = avg_px * max(0.0, float(self.settings.live_cost_pct))
+        shoonya_fees = (
+            compute_shoonya_intraday_charges(sig.entry_price, exit_price, eff_qty, sig.direction)
+            if self.settings.use_shoonya_charges
+            else 0.0
+        )
+        fee_per_share = shoonya_fees / eff_qty
+        pnl_per_share = round(gross_pnl_per_share - slippage_per_share - fee_per_share, 2)
         r_multiple = round(pnl_per_share / sig.risk_per_share, 2) if sig.risk_per_share > 0 else 0.0
-        sim_pnl = round(pnl_per_share * sig.simulated_qty, 2)
+        sim_pnl = round(pnl_per_share * eff_qty, 2)
         exit_ts_str = _ensure_ist(exit_time_ist).isoformat(timespec="seconds")
 
         row = self._db.update_signal_close(

@@ -29,7 +29,7 @@ import requests
 from dotenv import load_dotenv
 from youtube_transcript_api import YouTubeTranscriptApi
 
-from core.universe import is_liquid_nse_symbol
+from core.universe import get_symbol_sector, is_liquid_nse_symbol
 
 logger = logging.getLogger(__name__)
 
@@ -841,15 +841,20 @@ def rank_watchlist(
     top_n: int = 15,
     exclude_symbols: set[str] | list[str] | tuple[str, ...] | None = None,
     liquid_only: bool = False,
+    exclude_sectors: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> list[WatchlistEntry]:
     """Aggregate, score, and rank the Top N NSE equities in play."""
     excluded = {s.strip().upper().removesuffix("-EQ") for s in (exclude_symbols or []) if s}
+    excluded_sec = {s.strip().upper() for s in (exclude_sectors or []) if s}
     grouped: dict[str, list[StockMention]] = defaultdict(list)
     for mention in mentions:
         if mention.symbol in excluded:
             continue
         if liquid_only and not is_liquid_nse_symbol(mention.symbol):
             logger.info("Skipped non-liquid/non-F&O mention %s (LIQUID_UNIVERSE_ONLY enabled).", mention.symbol)
+            continue
+        if excluded_sec and get_symbol_sector(mention.symbol) in excluded_sec:
+            logger.info("Skipped excluded sector %s (%s).", mention.symbol, get_symbol_sector(mention.symbol))
             continue
         grouped[mention.symbol].append(mention)
 
@@ -925,6 +930,7 @@ def run_premarket_pipeline(
     env_path: str | Path | None = None,
     exclude_symbols: set[str] | list[str] | tuple[str, ...] | None = None,
     liquid_only: bool = False,
+    exclude_sectors: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Execute the full Phase 2 pre-market pipeline and write watchlist JSON."""
     load_dotenv(dotenv_path=env_path, override=False)
@@ -994,6 +1000,7 @@ def run_premarket_pipeline(
             top_n=max(len(mentions), eff_top_n),
             exclude_symbols=exclude_symbols,
             liquid_only=liquid_only,
+            exclude_sectors=exclude_sectors,
         )
         limit = max(1, eff_top_n)
         watchlist = all_ranked[:limit]
