@@ -1,6 +1,6 @@
 ## Strategy 01: Double Inverted Hammer Absorption Reversal
 - **Source:** `video_20261207_171807.mp4` (@GAUTAMJHATREDAR)
-- **Status:** `VERIFIED`
+- **Status:** `DISABLED_CANDLESTICK`
 - **Market:** NSE Equities (Intraday)
 - **Timeframe:** 5m
 - **Indicators & Parameters:** Pure Price Action (OHLC), ATR(14)

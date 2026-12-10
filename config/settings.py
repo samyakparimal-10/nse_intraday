@@ -68,11 +68,17 @@ class Settings:
     max_open_trades: int = 0
     daily_max_loss_r: float = 0.0
     max_sector_positions: int = 0
+    default_slot_alloc_pct: float = 1.0
+    ict_slot_alloc_pct: float = 1.0
+    min_order_value_inr: float = 0.0
+    enforce_wallet_cash_cap: bool = False
     nifty_regime_filter: bool = False
     liquid_universe_only: bool = False
     pure_smc_only: bool = False
     enable_breakeven_lock: bool = False
     live_cost_pct: float = 0.0
+    use_shoonya_charges: bool = False
+    exclude_sectors: tuple[str, ...] = ()
 
     # Market hours (IST)
     market_open: time = MARKET_OPEN_TIME
@@ -99,14 +105,24 @@ class Settings:
             max_stock_price=float(os.getenv("MAX_STOCK_PRICE", "5000")),
             max_capital_per_trade=float(os.getenv("MAX_CAPITAL_PER_TRADE", "2000")),
             intraday_leverage=float(os.getenv("INTRADAY_LEVERAGE", "5")),
-            risk_per_trade_inr=float(os.getenv("RISK_PER_TRADE_INR", "150")),
+            risk_per_trade_inr=float(os.getenv("RISK_PER_TRADE_INR", "120")),
             max_trades_per_day=int(os.getenv("MAX_TRADES_PER_DAY", "0")),
-            max_open_trades=int(os.getenv("MAX_OPEN_TRADES", "0")),
+            max_open_trades=int(os.getenv("MAX_OPEN_TRADES", "2")),
             daily_max_loss_r=float(os.getenv("DAILY_MAX_LOSS_R", "0")),
             max_sector_positions=int(os.getenv("MAX_SECTOR_POSITIONS", "0")),
+            default_slot_alloc_pct=float(os.getenv("DEFAULT_SLOT_ALLOC_PCT", "0.50")),
+            ict_slot_alloc_pct=float(os.getenv("ICT_SLOT_ALLOC_PCT", "0.75")),
+            min_order_value_inr=float(os.getenv("MIN_ORDER_VALUE_INR", "2000")),
+            enforce_wallet_cash_cap=_env_bool("ENFORCE_WALLET_CASH_CAP", True),
             nifty_regime_filter=_env_bool("NIFTY_REGIME_FILTER", True),
             liquid_universe_only=_env_bool("LIQUID_UNIVERSE_ONLY", True),
             pure_smc_only=_env_bool("PURE_SMC_ONLY", True),
-            enable_breakeven_lock=_env_bool("ENABLE_BREAKEVEN_LOCK", True),
-            live_cost_pct=float(os.getenv("LIVE_COST_PCT", "0.0007")),
+            enable_breakeven_lock=_env_bool("ENABLE_BREAKEVEN_LOCK", False),
+            live_cost_pct=float(os.getenv("LIVE_COST_PCT", "0.0002")),
+            use_shoonya_charges=_env_bool("USE_SHOONYA_CHARGES", True),
+            exclude_sectors=tuple(
+                s.strip().upper()
+                for s in os.getenv("EXCLUDE_SECTORS", "METALS_MINING").split(",")
+                if s.strip()
+            ),
         )

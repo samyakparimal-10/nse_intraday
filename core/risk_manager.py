@@ -70,8 +70,9 @@ def compute_position_sizing(
     max_capital_per_trade: float = 2000.0,
     intraday_leverage: float = 5.0,
     risk_per_trade_inr: float = 0.0,
+    min_order_value_inr: float = 0.0,
 ) -> PositionSizing:
-    """Compute share quantity capped by both 5x MIS margin and constant rupee risk."""
+    """Compute share quantity capped by slot margin, min order value, and constant rupee risk."""
     buying_power = max(0.0, float(max_capital_per_trade) * max(1.0, float(intraday_leverage)))
     if entry_price <= 0:
         return PositionSizing(0, buying_power, 0.0, 0.0, "Non-positive entry price")
@@ -104,9 +105,49 @@ def compute_position_sizing(
     else:
         qty = max(1, qty_margin)
 
+    order_value = round(qty * entry_price, 2)
+    if min_order_value_inr > 0 and order_value < float(min_order_value_inr):
+        return PositionSizing(
+            0,
+            buying_power,
+            0.0,
+            0.0,
+            f"Order value ₹{order_value:,.2f} below min allocation ₹{min_order_value_inr:,.0f}",
+        )
+
     margin_used = round((qty * entry_price) / eff_lev, 2)
     risk_inr = round(qty * max(0.0, risk_per_share), 2)
     return PositionSizing(qty=qty, buying_power=buying_power, margin_used=margin_used, risk_inr=risk_inr)
+
+
+def resolve_slot_capital_budget(
+    setup_type: str,
+    settings: Settings,
+    open_rows: list[dict] | None = None,
+) -> float:
+    """Return allowed margin for a trade under priority-tiered slots & free wallet cash."""
+    total_cap = max(0.0, float(settings.max_capital_per_trade))
+    tag = (setup_type or "").upper()
+    is_ict = ("ICT" in tag) or ("STRATEGY_13" in tag)
+    raw_pct = settings.ict_slot_alloc_pct if is_ict else settings.default_slot_alloc_pct
+    slot_pct = min(1.0, max(0.0, float(raw_pct))) if raw_pct > 0 else 1.0
+    slot_cap = round(total_cap * slot_pct, 2)
+
+    if not settings.enforce_wallet_cash_cap or not open_rows:
+        return slot_cap
+
+    eff_lev = max(1.0, float(settings.intraday_leverage))
+    locked_margin = 0.0
+    for row in open_rows:
+        try:
+            px = float(row.get("entry_price") or 0.0)
+            q = int(row.get("simulated_qty") or 0)
+            if px > 0 and q > 0:
+                locked_margin += (px * q) / eff_lev
+        except (TypeError, ValueError):
+            continue
+    free_cash = max(0.0, round(total_cap - locked_margin, 2))
+    return min(slot_cap, free_cash)
 
 
 def round_to_tick(price: float, tick_size: float = 0.05) -> float:
@@ -358,12 +399,26 @@ class RiskManager:
                     direction=signal.direction,
                 )
 
+            open_rows: list[dict] = []
+            if self.settings.enforce_wallet_cash_cap:
+                try:
+                    db = SignalDatabase(db_path=self.signals_db_path, database_url=self.database_url)
+                    open_rows = db.fetch_signals(status="OPEN", date_ist=date_ist)
+                except Exception as exc:
+                    logger.warning("Open margin DB check failed: %s", exc)
+
+            slot_budget = resolve_slot_capital_budget(
+                setup_type=signal.setup_type,
+                settings=self.settings,
+                open_rows=open_rows,
+            )
             sizing = compute_position_sizing(
                 entry_price=entry,
                 risk_per_share=risk,
-                max_capital_per_trade=self.settings.max_capital_per_trade,
+                max_capital_per_trade=slot_budget,
                 intraday_leverage=self.settings.intraday_leverage,
                 risk_per_trade_inr=self.settings.risk_per_trade_inr,
+                min_order_value_inr=self.settings.min_order_value_inr,
             )
             if sizing.qty < 1:
                 self.last_block_reason = f"Position sizing rejected {sym}: {sizing.rejected_reason}"
