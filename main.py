@@ -376,6 +376,20 @@ class TradingBotOrchestrator:
 
     def start_market_feed(self, connect_timeout: float = 15.0) -> bool:
         """Authenticate Shoonya OAuth, warm up 5m bars, filter by price, and open WebSocket feed."""
+        logger.info(
+            "Bot Config: mode=%s | price=₹%.0f–₹%.0f | risk=₹%.0f | cap_day=%s open=%s sector=%s daily_loss_R=%s | nifty_regime=%s liquid_only=%s be_lock=%s",
+            self.settings.strategy_mode,
+            self.settings.min_stock_price,
+            self.settings.max_stock_price,
+            self.settings.risk_per_trade_inr,
+            self.settings.max_trades_per_day or "OFF",
+            self.settings.max_open_trades or "OFF",
+            self.settings.max_sector_positions or "OFF",
+            self.settings.daily_max_loss_r or "OFF",
+            self.settings.nifty_regime_filter,
+            self.settings.liquid_universe_only,
+            self.settings.enable_breakeven_lock,
+        )
         watchlist = self.strategy.reload_watchlist()
         if not watchlist:
             logger.warning("Watchlist is empty; cannot subscribe to NSE symbols.")

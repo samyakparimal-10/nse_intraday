@@ -45,7 +45,7 @@ services:
       - key: MAX_OPEN_TRADES
         value: "2"
       - key: DAILY_MAX_LOSS_R
-        value: "2.0"
+        value: "0"
       - key: MAX_SECTOR_POSITIONS
         value: "2"
       - key: NIFTY_REGIME_FILTER

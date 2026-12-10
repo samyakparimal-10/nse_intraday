@@ -101,7 +101,7 @@ class Settings:
             risk_per_trade_inr=float(os.getenv("RISK_PER_TRADE_INR", "150")),
             max_trades_per_day=int(os.getenv("MAX_TRADES_PER_DAY", "4")),
             max_open_trades=int(os.getenv("MAX_OPEN_TRADES", "2")),
-            daily_max_loss_r=float(os.getenv("DAILY_MAX_LOSS_R", "2.0")),
+            daily_max_loss_r=float(os.getenv("DAILY_MAX_LOSS_R", "0")),
             max_sector_positions=int(os.getenv("MAX_SECTOR_POSITIONS", "2")),
             nifty_regime_filter=_env_bool("NIFTY_REGIME_FILTER", True),
             liquid_universe_only=_env_bool("LIQUID_UNIVERSE_ONLY", True),
