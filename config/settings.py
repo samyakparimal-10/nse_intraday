@@ -38,6 +38,8 @@ class Settings:
     signals_db_path: Path = Path("data/signals.db")
     dedup_cache_path: Path = Path("data/alerted_today.json")
     token_cache_path: Path = Path("data/shoonya_token.json")
+    daily_historical_dir: Path = Path("data/historical")
+    kb_historical_dir: Path = Path("knowledge_base/historical")
     database_url: str = ""
     dashboard_pin: str = ""
     keepalive_url: str = ""
@@ -78,6 +80,7 @@ class Settings:
     enable_breakeven_lock: bool = False
     live_cost_pct: float = 0.0
     use_shoonya_charges: bool = False
+    use_daily_context: bool = True
     exclude_sectors: tuple[str, ...] = ()
 
     # Market hours (IST)
@@ -97,6 +100,8 @@ class Settings:
             signals_db_path=Path(os.getenv("SIGNALS_DB_PATH", "data/signals.db")),
             dedup_cache_path=Path(os.getenv("DEDUP_CACHE_PATH", "data/alerted_today.json")),
             token_cache_path=Path(os.getenv("SHOONYA_TOKEN_CACHE", "data/shoonya_token.json")),
+            daily_historical_dir=Path(os.getenv("DAILY_HISTORICAL_DIR", "data/historical")),
+            kb_historical_dir=Path(os.getenv("KB_HISTORICAL_DIR", "knowledge_base/historical")),
             database_url=os.getenv("DATABASE_URL", "").strip(),
             dashboard_pin=os.getenv("DASHBOARD_PIN", "").strip(),
             keepalive_url=(os.getenv("KEEPALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/"),
@@ -120,6 +125,7 @@ class Settings:
             enable_breakeven_lock=_env_bool("ENABLE_BREAKEVEN_LOCK", False),
             live_cost_pct=float(os.getenv("LIVE_COST_PCT", "0.0002")),
             use_shoonya_charges=_env_bool("USE_SHOONYA_CHARGES", True),
+            use_daily_context=_env_bool("USE_DAILY_CONTEXT", True),
             exclude_sectors=tuple(
                 s.strip().upper()
                 for s in os.getenv("EXCLUDE_SECTORS", "METALS_MINING").split(",")

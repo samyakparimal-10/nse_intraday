@@ -392,6 +392,19 @@ def resolve_nse_equity_tokens(
                     match = item
                     break
 
+        if match is None and lookup_sym == "TATAMOTORS":
+            # Post-demerger fallback: legacy TATAMOTORS renamed to TMPV on NSE.
+            for alt_sym in ("TMPV", "TMCV"):
+                alt_target = f"{alt_sym}-EQ"
+                resp = api.searchscrip(exchange="NSE", searchtext=alt_target)
+                alt_vals = (resp or {}).get("values") or []
+                for item in alt_vals:
+                    if item.get("exch") == "NSE" and item.get("tsym", "").upper() == alt_target:
+                        match = item
+                        break
+                if match is not None:
+                    break
+
         if match is None:
             logger.warning("Could not resolve NSE equity token for symbol '%s'.", sym)
             continue

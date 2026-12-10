@@ -1,3 +1,10 @@
+# Daily Historical Knowledge Base (10-Year NSE Context)
+- **Active Datasets (`core/daily_context.py`):**
+  - `TATAMOTORS` / `TMPV` -> `knowledge_base/historical/TMPV_1d.csv` (`2016-12-12` to `2026-12-10`, `2,471` trading days; 10Y High `1179.00`, 10Y Low `63.50`, Latest Close `258.00`; auto-synced with live Shoonya `get_daily_price_series` into `data/historical/`)
+  - `TMCV` -> `knowledge_base/historical/TMCV_1d.csv` (`2025-11-12` to `2026-12-10`, `267` trading days; Commercial Vehicles post-demerger; Latest Close `416.60`)
+
+---
+
 ## Strategy 01: Double Inverted Hammer Absorption Reversal
 - **Source:** `video_20261207_171807.mp4` (@GAUTAMJHATREDAR)
 - **Status:** `DISABLED_CANDLESTICK`

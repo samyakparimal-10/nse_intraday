@@ -21,6 +21,7 @@ import numpy as np
 import pandas as pd
 
 from config.settings import IST, Settings
+from core.daily_context import compute_daily_context, load_daily_history
 from core.universe import get_symbol_sector
 
 logger = logging.getLogger(__name__)
@@ -307,6 +308,39 @@ class IntradayStrategy:
         )
         self._kb_mtime_ns: int | None = None
         self._verified_kb_strategies: list[Any] = []
+        self._daily_df_cache: dict[str, pd.DataFrame] = {}
+
+    def refresh_daily_context(self, symbol: str | None = None) -> None:
+        """Clear cached daily history so freshly synced Shoonya bars are picked up."""
+        if symbol is None:
+            self._daily_df_cache.clear()
+        else:
+            self._daily_df_cache.pop(symbol.strip().upper().removesuffix("-EQ"), None)
+
+    def _check_daily_alignment(
+        self,
+        sym: str,
+        direction: str,
+        entry_price: float,
+        stop_loss: float,
+    ) -> tuple[bool, str, str]:
+        """Validate signal against 10Y daily historical trend & major S/R if data exists."""
+        if not getattr(self.settings, "use_daily_context", True):
+            return True, "", ""
+        if sym not in self._daily_df_cache:
+            self._daily_df_cache[sym] = load_daily_history(
+                sym,
+                daily_dir=self.settings.daily_historical_dir,
+                kb_dir=self.settings.kb_historical_dir,
+                kb_path=self.settings.knowledge_base_path,
+            )
+        daily_df = self._daily_df_cache[sym]
+        if daily_df is None or daily_df.empty:
+            return True, "", ""
+        ctx = compute_daily_context(daily_df, current_price=entry_price, symbol=sym)
+        if ctx is None:
+            return True, "", ""
+        return ctx.evaluate_signal_alignment(direction, entry_price, stop_loss)
 
     def _get_verified_kb_strategies(self) -> list[Any]:
         """Load only Status: VERIFIED strategies from knowledge_base.md (never TESTING/REJECTED)."""
@@ -428,6 +462,16 @@ class IntradayStrategy:
                 logger.info("Skipped KB rule %s for %s: %s", kb_strat.strategy_id, sym, reg_reason)
                 continue
 
+            ok_daily, daily_reason, daily_tag = self._check_daily_alignment(
+                sym,
+                hit["direction"],
+                float(hit["entry_price"]),
+                float(hit["stop_loss"]),
+            )
+            if not ok_daily:
+                logger.info("Skipped KB rule %s for %s: %s", kb_strat.strategy_id, sym, daily_reason)
+                continue
+
             setup_tag = f"KB_{kb_strat.strategy_id.upper()[:28]}"
             extras: list[str] = []
             if "probability" in hit:
@@ -436,6 +480,8 @@ class IntradayStrategy:
                 extras.append(str(hit["smc_context"]))
             if "rvol" in hit and hit["rvol"] is not None:
                 extras.append(f"RVOL: {float(hit['rvol']):.2f}x")
+            if daily_tag:
+                extras.append(daily_tag)
             prob_suffix = f" [{' | '.join(extras)}]" if extras else ""
             signal = StrategySignal(
                 symbol=sym,
@@ -775,6 +821,33 @@ class IntradayStrategy:
                 sug_sl = None
                 sug_tgt = None
 
+        sign_dir = 1.0 if direction == "BUY" else -1.0
+        eff_sl = sug_sl if sug_sl is not None else (latest_close - sign_dir * latest_atr * self.settings.atr_sl_multiplier)
+        ok_daily, daily_reason, daily_tag = self._check_daily_alignment(
+            sym,
+            direction,
+            latest_close,
+            eff_sl,
+        )
+        if not ok_daily:
+            return StrategyEvaluation(
+                symbol=sym,
+                triggered=False,
+                reason=daily_reason,
+                has_bullish_bias=has_bullish_bias,
+                in_market_window=True,
+                orb_breakout=orb_break,
+                above_vwap=vwap_aligned,
+                volume_confirmed=volume_confirmed,
+            )
+
+        catalyst_txt = f"{bias.catalyst} {daily_tag}".strip() if daily_tag else bias.catalyst
+        reason_txt = (
+            f"Triggered {direction} [{setup_type}] (mode={self.settings.strategy_mode}) {daily_tag}".strip()
+            if daily_tag
+            else f"Triggered {direction} [{setup_type}] (mode={self.settings.strategy_mode})."
+        )
+
         signal = StrategySignal(
             symbol=sym,
             direction=direction,
@@ -790,7 +863,7 @@ class IntradayStrategy:
             ema_20=round(latest_close if np.isnan(latest_ema) else latest_ema, 2),
             premarket_sentiment=bias.sentiment,
             premarket_score=bias.score,
-            catalyst=bias.catalyst,
+            catalyst=catalyst_txt,
             setup_type=setup_type,
             suggested_stop_loss=sug_sl,
             suggested_target_price=sug_tgt,
@@ -798,7 +871,7 @@ class IntradayStrategy:
         return StrategyEvaluation(
             symbol=sym,
             triggered=True,
-            reason=f"Triggered {direction} [{setup_type}] (mode={self.settings.strategy_mode}).",
+            reason=reason_txt,
             signal=signal,
             has_bullish_bias=has_bullish_bias,
             in_market_window=True,

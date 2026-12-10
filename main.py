@@ -25,6 +25,7 @@ from typing import Any
 import pandas as pd
 
 from config.settings import IST, Settings
+from core.daily_context import sync_daily_history_from_shoonya
 from core.db import SignalDatabase, resolve_database_url
 from core.exporter import export_all_reports
 from core.notifier import TelegramNotifier
@@ -440,6 +441,19 @@ class TradingBotOrchestrator:
             logger.warning(msg)
             self.notifier.send_message(msg)
             return False
+
+        if self.settings.use_daily_context:
+            try:
+                sync_daily_history_from_shoonya(
+                    api,
+                    instruments,
+                    cache_dir=self.settings.daily_historical_dir,
+                    kb_dir=self.settings.kb_historical_dir,
+                    kb_path=self.settings.knowledge_base_path,
+                )
+                self.strategy.refresh_daily_context()
+            except Exception as exc:
+                logger.warning("Failed syncing Shoonya daily history: %s", exc)
 
         start_ts = datetime.now(IST)
         ws_instruments = dict(instruments)
