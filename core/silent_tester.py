@@ -53,6 +53,10 @@ from core.shoonya_auth import ShoonyaAuthManager, ShoonyaConfig, resolve_nse_equ
 from core.shoonya_feed import parse_shoonya_tpseries
 from core.smc import (
     compute_cdh_cdl_levels,
+    compute_mtf_bias,
+    detect_equal_levels,
+    detect_fvgs,
+    detect_order_blocks,
     is_timeframe_bar_close,
     normalize_timeframe_label,
     resample_ohlcv,
@@ -255,6 +259,8 @@ def _detect_rule_kind(title: str, section: str) -> tuple[str, dict[str, Any] | N
         return "ema_crossover", None
     if ("external liquidity" in lower_blob or ("cdh" in lower_blob and "cdl" in lower_blob)) and ("1h" in lower_blob or "htf" in lower_blob):
         return "ict_external_liquidity", None
+    if ("eqh" in lower_blob or "eql" in lower_blob or "equal high" in lower_blob) and ("sweep" in lower_blob or "liquidity" in lower_blob):
+        return "smc_eqhl_ob_fvg", None
     if ("smart money" in lower_blob or "smc" in lower_blob) and ("choch" in lower_blob or "liquidity sweep" in lower_blob or "mss" in lower_blob):
         return "smc_liquidity_sweep", None
     if "rvol" in lower_blob and ("probability" in lower_blob or "screener" in lower_blob or "volume-shock" in lower_blob):
@@ -314,6 +320,7 @@ def _parse_section_to_strategy(title: str, section: str) -> KBStrategy:
         "orb_breakout",
         "nr7_prb",
         "rvol_probability",
+        "smc_eqhl_ob_fvg",
         "smc_liquidity_sweep",
         "ict_external_liquidity",
     ):
@@ -417,6 +424,18 @@ def _parse_section_to_strategy(title: str, section: str) -> KBStrategy:
             "min_probability": float(m_prob.group(1)) if m_prob else 55.0,
             "sl_pct": float(m_sl.group(1)) / 100.0 if m_sl else 0.008,
             "target_pct": float(m_tg.group(1)) / 100.0 if m_tg else 0.016,
+            "one_per_day": True,
+        }
+    elif rule_kind == "smc_eqhl_ob_fvg":
+        tgt_line = _extract_field_value(section, "Target / Exit").lower().replace("`", "")
+        m_rr = re.search(r"1\s*:\s*(\d+(?:\.\d+)?)", tgt_line)
+        m_rtod = re.search(r"rvol[_\s]*(?:tod)?\s*>=?\s*(\d+(?:\.\d+)?)", sec_clean)
+        params = {
+            "min_rvol_tod": float(m_rtod.group(1)) if m_rtod else 1.2,
+            "rr_ratio": float(m_rr.group(1)) if m_rr else 2.0,
+            "min_body_ratio": 0.50,
+            "min_sl_pct": 0.0045,
+            "max_sl_pct": 0.012,
             "one_per_day": True,
         }
     elif rule_kind == "smc_liquidity_sweep":
@@ -1917,6 +1936,121 @@ def evaluate_smc_sweep_choch_at(
     return hit
 
 
+def evaluate_smc_eqhl_ob_fvg_at(
+    work: pd.DataFrame,
+    idx_pos: int,
+    rvol_tod_series: pd.Series | None = None,
+    vwap_series: pd.Series | None = None,
+    atr_series: pd.Series | None = None,
+    h1_bias_series: pd.Series | None = None,
+    start_time: time = time(9, 45),
+    end_time: time = time(14, 30),
+    tick_size: float = 0.05,
+    allowed_direction: str = "BOTH",
+    min_rvol_tod: float = 1.2,
+    rr_ratio: float = 2.0,
+    min_body_ratio: float = 0.50,
+    min_sl_pct: float = 0.0045,
+    max_sl_pct: float = 0.012,
+    tolerance_pct: float = 0.0012,
+    **_unused: Any,
+) -> dict[str, Any] | None:
+    """Evaluate SMC Equal Highs/Lows (EQH/EQL) Liquidity Sweep + OB/FVG & 1H HTF Rejection."""
+    if idx_pos < 25 or idx_pos >= len(work):
+        return None
+    bar_ts = work.index[idx_pos].to_pydatetime()
+    if not (start_time <= bar_ts.time() < end_time):
+        return None
+    bar_date = bar_ts.date()
+    if work.index[idx_pos - 1].date() != bar_date:
+        return None
+
+    r_tod_s = rvol_tod_series if rvol_tod_series is not None else compute_rvol_tod_series(work)
+    r_tod = float(r_tod_s.iloc[idx_pos])
+    if r_tod < min_rvol_tod:
+        return None
+
+    vwap_s = vwap_series if vwap_series is not None else compute_multi_session_vwap(work)
+    raw_vw = vwap_s.iloc[idx_pos]
+    if pd.isna(raw_vw) or float(raw_vw) <= 0:
+        return None
+    vw = float(raw_vw)
+
+    atr_vals = atr_series if atr_series is not None else compute_atr(work, period=14)
+    at = float(atr_vals.iloc[idx_pos])
+    if not np.isfinite(at) or at <= 0:
+        return None
+
+    h1_s = h1_bias_series if h1_bias_series is not None else _compute_1h_ema_bias_series(work)
+    hb = int(h1_s.iloc[idx_pos])
+
+    dates = work.index.date
+    day_start = idx_pos
+    while day_start > 0 and dates[day_start - 1] == bar_date:
+        day_start -= 1
+    if idx_pos - day_start < 10:
+        return None
+
+    eq = detect_equal_levels(work.iloc[max(day_start, idx_pos - 24) : idx_pos - 1], lookback=22, tolerance_pct=tolerance_pct)
+    curr = work.iloc[idx_pos]
+    c = float(curr["close"])
+    o = float(curr["open"])
+    rng = float(curr["high"]) - float(curr["low"])
+    if rng <= 0 or abs(c - o) / rng < min_body_ratio:
+        return None
+
+    prev = work.iloc[idx_pos - 1]
+    prev_l = float(prev["low"])
+    prev_h = float(prev["high"])
+    prev_c = float(prev["close"])
+
+    direction: str | None = None
+    sweep_ext = 0.0
+    pool_label = ""
+    if allowed_direction in ("BUY", "BOTH") and eq["EQL"] and hb == 1 and c > o and c > vw and c > prev_h:
+        eql = min(eq["EQL"])
+        if prev_l < eql <= prev_c:
+            direction = "BUY"
+            sweep_ext = prev_l
+            pool_label = f"EQL {eql:.1f}"
+    elif allowed_direction in ("SELL", "BOTH") and eq["EQH"] and hb == -1 and c < o and c < vw and c < prev_l:
+        eqh = max(eq["EQH"])
+        if prev_h > eqh >= prev_c:
+            direction = "SELL"
+            sweep_ext = prev_h
+            pool_label = f"EQH {eqh:.1f}"
+
+    if direction is None:
+        return None
+
+    sub = work.iloc[max(0, idx_pos - 6) : idx_pos + 1]
+    matched_fvgs = [g for g in detect_fvgs(sub) if g.direction == direction]
+    matched_obs = [b for b in detect_order_blocks(sub) if b.direction == direction]
+    if not (matched_fvgs or matched_obs):
+        return None
+
+    ep = round_to_tick(c, tick_size)
+    if ep <= 0:
+        return None
+    if direction == "BUY":
+        sl = round_to_tick(min(sweep_ext - 0.1 * at, ep - min_sl_pct * ep), tick_size)
+        rk = ep - sl
+        tg = round_to_tick(ep + rr_ratio * rk, tick_size)
+    else:
+        sl = round_to_tick(max(sweep_ext + 0.1 * at, ep + min_sl_pct * ep), tick_size)
+        rk = sl - ep
+        tg = round_to_tick(ep - rr_ratio * rk, tick_size)
+    if tg <= 0 or rk < 0.002 * ep or rk > max_sl_pct * ep:
+        return None
+
+    zone_tag = f"FVG {matched_fvgs[-1].zone_low:.1f}-{matched_fvgs[-1].zone_high:.1f}" if matched_fvgs else f"OB {matched_obs[-1].zone_low:.1f}-{matched_obs[-1].zone_high:.1f}"
+    mtf = compute_mtf_bias(work, as_of_idx=idx_pos)
+    hit = _build_trade_hit(direction, ep, sl, tg, at)
+    hit["rvol"] = round(r_tod, 2)
+    hit["smc_context"] = f"SMC {pool_label} Sweep | {zone_tag} | MTF {mtf['label']}"
+    return hit
+
+
 def evaluate_kb_strategy_latest_bar(
     kb_strategy: KBStrategy,
     candles_5m: pd.DataFrame,
@@ -2062,6 +2196,18 @@ def evaluate_kb_strategy_latest_bar(
             work,
             idx_pos=len(work) - 1,
             orb_by_date=orb_levels,
+            start_time=kb_strategy.start_time_ist,
+            end_time=kb_strategy.end_time_ist,
+            tick_size=tick_size,
+            allowed_direction=allowed_dir,
+            **kb_strategy.params,
+        )
+
+    if kb_strategy.rule_kind == "smc_eqhl_ob_fvg":
+        allowed_dir = preferred_direction or kb_strategy.direction
+        return evaluate_smc_eqhl_ob_fvg_at(
+            work,
+            idx_pos=len(work) - 1,
             start_time=kb_strategy.start_time_ist,
             end_time=kb_strategy.end_time_ist,
             tick_size=tick_size,
@@ -2540,6 +2686,29 @@ def _backtest_rule_kind_symbol(
             slippage_tax_pct,
             one_per_day=bool(kb_strategy.params.get("one_per_day", True)),
         )
+    if kind == "smc_eqhl_ob_fvg":
+        rvol_tod_s = compute_rvol_tod_series(work)
+        vwap_s = compute_multi_session_vwap(work)
+        h1_s = _compute_1h_ema_bias_series(work)
+        return _run_bar_evaluator_backtest(
+            symbol,
+            work,
+            25,
+            lambda idx: evaluate_smc_eqhl_ob_fvg_at(
+                work,
+                idx_pos=idx,
+                rvol_tod_series=rvol_tod_s,
+                vwap_series=vwap_s,
+                atr_series=atr_series,
+                h1_bias_series=h1_s,
+                start_time=kb_strategy.start_time_ist,
+                end_time=kb_strategy.end_time_ist,
+                allowed_direction=kb_strategy.direction,
+                **kb_strategy.params,
+            ),
+            slippage_tax_pct,
+            one_per_day=bool(kb_strategy.params.get("one_per_day", True)),
+        )
     if kind in ("smc_liquidity_sweep", "ict_external_liquidity"):
         pdhl = compute_previous_day_hl(work)
         if not pdhl:
@@ -2688,7 +2857,7 @@ def backtest_kb_strategy(
                     sym, df_run, kb_strategy, slippage_tax_pct=slippage_tax_pct
                 )
             )
-        elif kb_strategy.rule_kind in ("bullish_flag", "ema_crossover", "prb_breakout", "orb_breakout", "nr7_prb", "rvol_probability", "smc_liquidity_sweep", "ict_external_liquidity"):
+        elif kb_strategy.rule_kind in ("bullish_flag", "ema_crossover", "prb_breakout", "orb_breakout", "nr7_prb", "rvol_probability", "smc_eqhl_ob_fvg", "smc_liquidity_sweep", "ict_external_liquidity"):
             all_trades.extend(
                 _backtest_rule_kind_symbol(
                     sym, df_run, kb_strategy, slippage_tax_pct=slippage_tax_pct

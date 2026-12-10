@@ -223,7 +223,9 @@ def test_strategy_bearish_triggers_sell_breakdown(tmp_path: Path) -> None:
 
 
 def test_strategy_respects_min_and_max_stock_price_filter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    for var in ("MIN_STOCK_PRICE", "MAX_STOCK_PRICE", "MAX_CAPITAL_PER_TRADE", "DAILY_MAX_LOSS_R", "MAX_TRADES_PER_DAY", "MAX_OPEN_TRADES", "MAX_SECTOR_POSITIONS"):
+    from dataclasses import replace
+
+    for var in ("MIN_STOCK_PRICE", "MAX_STOCK_PRICE", "MAX_CAPITAL_PER_TRADE", "DAILY_MAX_LOSS_R", "MAX_TRADES_PER_DAY", "MAX_OPEN_TRADES", "MAX_SECTOR_POSITIONS", "PURE_SMC_ONLY"):
         monkeypatch.delenv(var, raising=False)
     empty_env = tmp_path / ".env"
     empty_env.write_text("", encoding="utf-8")
@@ -234,9 +236,10 @@ def test_strategy_respects_min_and_max_stock_price_filter(monkeypatch: pytest.Mo
     assert env_settings.max_capital_per_trade == 2000.0
     assert env_settings.daily_max_loss_r == 0.0
     assert env_settings.max_trades_per_day == 0
+    assert env_settings.pure_smc_only is True
 
     watchlist = {"RELIANCE": WatchlistItem("RELIANCE", "BULLISH", 0.90, 0.85, "Catalyst")}
-    strategy = IntradayStrategy(settings=env_settings, watchlist=watchlist)
+    strategy = IntradayStrategy(settings=replace(env_settings, pure_smc_only=False), watchlist=watchlist)
     # 5230.0 exceeds 5000 max_stock_price
     df_high = _make_5m_bars(breakout_close=2530.0, breakout_volume=25000.0) + 2700.0
     df_high["volume"] = _make_5m_bars(breakout_close=2530.0, breakout_volume=25000.0)["volume"]

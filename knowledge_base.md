@@ -64,7 +64,7 @@
 
 ## Strategy 04: 9:20 AM BYR Momentum Breakout (Gap-Up + Supertrend + RSI)
 - **Source:** It’s Boring. But It Works. | 9:20 AM Intraday Strategy for Beginners (http://www.youtube.com/watch?v=7_VhduccinA)
-- **Status:** `VERIFIED`
+- **Status:** `DISABLED_NON_SMC`
 - **Market:** NSE Equities (Intraday)
 - **Timeframe:** 5m [00:05:42]
 - **Indicators & Parameters:**
@@ -173,7 +173,7 @@
 
 ## Strategy 09: Opening Range Breakout (ORB — 15m / 30m)
 - **Source:** Intraday Trading Tactics: My Top 5 Strategies Revealed (http://www.youtube.com/watch?v=k22dBXDk980)
-- **Status:** `VERIFIED`
+- **Status:** `DISABLED_NON_SMC`
 - **Market:** NSE Equities (Intraday)
 - **Timeframe:** 5m execution on 15m Opening Range [00:12:52]
 - **Indicators & Parameters:** Opening Range High/Low (`ORH`, `ORL`, first 15m `9:15–9:30 AM IST`), Session `VWAP`, Volume SMA (`Volume >= 1.2 * SMA(Volume, 20)`), and Opening Gap alignment (`Gap >= 0.4%` for Longs / `<= -0.4%` for Shorts) [tuned from raw ORB]
@@ -216,7 +216,7 @@
 
 ## Strategy 11: Volume-Shock (RVOL Screener) + ORB/VWAP Price Action Probability Model
 - **Source:** Custom NSE Institutional Relative Volume & Price Action Probability Scanner
-- **Status:** `VERIFIED`
+- **Status:** `DISABLED_NON_SMC`
 - **Market:** NSE Equities (Intraday)
 - **Timeframe:** 5m execution on 15m Opening Range + Time-of-Day RVOL Screener
 - **Indicators & Parameters:**
@@ -286,5 +286,30 @@
 - **Time / Regime Filters:** `9:30 AM – 2:30 PM IST` NSE active liquidity window.
 - **Backtest Result (NSE 5m, after 0.08% costs):**
   - Trades: 31 | Win Rate: 67.7% | Profit Factor: 4.37 | Max DD: 0.90%
+
+
+## Strategy 14: SMC Equal High/Low (EQH/EQL) Liquidity Sweep + OB/FVG & 1H HTF Rejection
+- **Source:** SMC + ICT + Price Action Master Guide & Liquidity Masterclass
+- **Status:** `VERIFIED`
+- **Market:** NSE Equities (Intraday)
+- **Timeframe:** 1H (HTF Institutional Bias) / 5m (Execution)
+- **Indicators & Parameters:**
+  - Equal High/Low Liquidity Pools (`EQH` / `EQL`, 22-bar lookback, `0.12%` tolerance)
+  - Higher-Timeframe Narrative: `1H Close vs EMA(10)` (strictly closed prior 1H candle bias)
+  - Institutional Imbalance & Volume: Unmitigated `Order Block` or `FVG` (`core/smc.py`), `Session VWAP`, `RVOL_TOD >= 1.2`, strong rejection candle body (`>= 50%` range)
+- **Entry Rules (Long):**
+  1. `1H` HTF Bias is Bullish (`Close_1H > EMA10_1H`).
+  2. Previous 5m candle sweeps Equal Lows (`Low[t-1] < EQL <= Close[t-1]`).
+  3. Current strong bullish 5m candle breaks `High[t-1]` while `Close > VWAP`, `RVOL_TOD >= 1.2`, and recent `Order Block` or `FVG` supports the move.
+- **Entry Rules (Short):**
+  1. `1H` HTF Bias is Bearish (`Close_1H < EMA10_1H`).
+  2. Previous 5m candle sweeps Equal Highs (`High[t-1] > EQH >= Close[t-1]`).
+  3. Current strong bearish 5m candle breaks `Low[t-1]` while `Close < VWAP`, `RVOL_TOD >= 1.2`, and recent `Order Block` or `FVG` confirms supply.
+- **Stop-Loss:** Sweep wick extreme `± 0.1 * ATR(14)` (`0.45%–1.2%` structural risk bound).
+- **Target / Exit:** `1:2` Risk-to-Reward (`opposing liquidity`); max 1 setup/day per stock; intraday square-off at `3:15 PM IST`.
+- **Time / Regime Filters:** `9:45 AM – 2:30 PM IST` NSE intraday liquidity window.
+- **Backtest Result (NSE 5m, after 0.08% costs):**
+  - Trades: 90 | Win Rate: 52.2% | Profit Factor: 1.72 | OOS PF: 1.30 (OOS WR: 50.0%) | Stress 2x PF: 1.30
+
 
 

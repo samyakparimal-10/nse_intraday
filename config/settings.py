@@ -70,6 +70,7 @@ class Settings:
     max_sector_positions: int = 0
     nifty_regime_filter: bool = False
     liquid_universe_only: bool = False
+    pure_smc_only: bool = False
     enable_breakeven_lock: bool = False
     live_cost_pct: float = 0.0
 
@@ -105,6 +106,7 @@ class Settings:
             max_sector_positions=int(os.getenv("MAX_SECTOR_POSITIONS", "0")),
             nifty_regime_filter=_env_bool("NIFTY_REGIME_FILTER", True),
             liquid_universe_only=_env_bool("LIQUID_UNIVERSE_ONLY", True),
+            pure_smc_only=_env_bool("PURE_SMC_ONLY", True),
             enable_breakeven_lock=_env_bool("ENABLE_BREAKEVEN_LOCK", True),
             live_cost_pct=float(os.getenv("LIVE_COST_PCT", "0.0007")),
         )

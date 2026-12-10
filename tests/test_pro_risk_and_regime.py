@@ -317,9 +317,116 @@ def test_walk_forward_and_2x_slippage_stress_gate() -> None:
     _, _, _, thin_stress_pf = evaluate_walk_forward_and_stress(thin_trades)
     assert thin_stress_pf == 0.0
 
-    # Existing verified KB parses cleanly with walk-forward helper defaults
+    # Existing verified KB parses cleanly with pure SMC + Price Action only (Strategies 01, 12, 13, 14)
     if DEFAULT_KB_MD_PATH.exists():
         kb = load_kb_strategies(DEFAULT_KB_MD_PATH, status_filter="VERIFIED")
-        assert len(kb) >= 4
+        rule_kinds = {s.rule_kind for s in kb}
+        assert rule_kinds == {
+            "double_inverted_hammer",
+            "smc_liquidity_sweep",
+            "ict_external_liquidity",
+            "smc_eqhl_ob_fvg",
+        }
         res_empty = backtest_kb_strategy(kb[0], {}, require_walk_forward=True, require_stress_pass=True)
         assert res_empty.new_status == "NEEDS_TUNING"
+
+
+def test_pure_smc_only_blocks_orb_vwap_and_triggers_strategy_14(tmp_path: Path) -> None:
+    # 1. pure_smc_only=True rejects classic ORB_BREAKOUT & VWAP_TREND even in balanced mode
+    empty_kb = tmp_path / "empty.md"
+    empty_kb.write_text("", encoding="utf-8")
+    t0 = datetime(2026, 12, 9, 9, 15, tzinfo=IST)
+    orb_rows = []
+    for i in range(20):
+        orb_rows.append({"timestamp": datetime(2026, 12, 8, 13, 30, tzinfo=IST) + timedelta(minutes=5 * i), "open": 1000.0, "high": 1005.0, "low": 998.0, "close": 1002.0, "volume": 10000.0})
+    for i in range(3):
+        orb_rows.append({"timestamp": t0 + timedelta(minutes=5 * i), "open": 1004.0, "high": 1010.0, "low": 1002.0, "close": 1006.0, "volume": 10000.0})
+    orb_rows.append({"timestamp": datetime(2026, 12, 9, 9, 30, tzinfo=IST), "open": 1007.0, "high": 1020.0, "low": 1006.0, "close": 1018.0, "volume": 30000.0})
+
+    strat_pure = IntradayStrategy(
+        settings=Settings(knowledge_base_path=empty_kb, strategy_mode="balanced", pure_smc_only=True, max_stock_price=5000.0),
+        watchlist={"INFY": WatchlistItem("INFY", "BULLISH", 0.9, 0.9, "News")},
+    )
+    ev_orb_blocked = strat_pure.evaluate_symbol("INFY", pd.DataFrame(orb_rows).set_index("timestamp"))
+    assert ev_orb_blocked.triggered is False
+    assert "No SMC / Liquidity / Price Action" in ev_orb_blocked.reason
+
+    # 2. Strategy 14 (EQH/EQL Liquidity Sweep + OB/FVG & 1H HTF Rejection) parses and triggers BUY cleanly
+    s14_kb = tmp_path / "kb_s14.md"
+    s14_kb.write_text(
+        """## Strategy 14: SMC Equal High/Low (EQH/EQL) Liquidity Sweep + OB/FVG & 1H HTF Rejection
+- **Source:** SMC Guide
+- **Status:** `VERIFIED`
+- **Market:** NSE Equities (Intraday)
+- **Timeframe:** 1H (HTF) / 5m (Execution)
+- **Indicators & Parameters:**
+  - `RVOL_TOD >= 1.2`, `Session VWAP`, `Order Block` / `FVG`
+- **Entry Rules (Long):** Sweep EQL -> strong bullish close > VWAP & RVOL >= 1.2
+- **Entry Rules (Short):** Sweep EQH -> strong bearish close < VWAP & RVOL >= 1.2
+- **Stop-Loss:** Sweep extreme +/- 0.1 * ATR(14)
+- **Target / Exit:** `1:2` Risk-to-Reward
+- **Time / Regime Filters:** `9:45 AM – 2:30 PM IST`
+""",
+        encoding="utf-8",
+    )
+
+    # Build 12 uptrending prior days (so 1H EMA10 is BULLISH and RVOL_TOD baseline is low ~5k) + today EQL sweep -> OB rejection
+    rows: list[dict] = []
+    base = datetime(2026, 9, 1, 9, 15, tzinfo=IST)
+    d = 0
+    gen = 0
+    px = 980.0
+    while gen < 12:
+        day = base + timedelta(days=d)
+        d += 1
+        if day.weekday() >= 5:
+            continue
+        gen += 1
+        for b in range(25):
+            rows.append({
+                "timestamp": day + timedelta(minutes=5 * b),
+                "open": px,
+                "high": px + 2.0,
+                "low": px - 1.0,
+                "close": px + 1.0,
+                "volume": 4000.0,
+            })
+            px += 0.2
+
+    # Today's session: uptrend above VWAP with Equal Lows at 1050.0, bearish OB sweeping 1048.5 (< EQL 1050.0) closing 1050.3, then strong bullish rejection breaking high[t-1]
+    cur_day = day + timedelta(days=1 if day.weekday() < 4 else 3)
+    today_bars = [
+        (0, 1051.0, 1054.0, 1050.0, 1053.0, 6000.0),   # Low = 1050.0 (pivot 1)
+        (1, 1053.0, 1056.0, 1051.5, 1054.5, 6000.0),
+        (2, 1054.5, 1057.0, 1052.0, 1055.0, 6000.0),
+        (3, 1055.0, 1056.0, 1050.0, 1051.5, 6000.0),   # Low = 1050.0 (EQL pivot 2!)
+        (4, 1051.5, 1055.0, 1051.0, 1054.0, 6000.0),
+        (5, 1054.0, 1056.0, 1052.0, 1054.5, 6000.0),
+        (6, 1054.5, 1055.5, 1051.0, 1052.0, 6000.0),
+        (7, 1052.0, 1054.0, 1051.0, 1053.0, 6000.0),
+        (8, 1053.0, 1055.0, 1052.0, 1054.0, 6000.0),
+        (9, 1054.0, 1055.0, 1051.5, 1052.5, 6000.0),
+        (10, 1052.5, 1053.5, 1048.5, 1050.5, 9000.0),  # Bearish OB sweeping EQL 1050.0 & closing back inside >= 1050.0!
+        (11, 1050.8, 1059.0, 1050.5, 1058.5, 15000.0), # Strong bullish rejection > VWAP & > high[t-1] (creates Bullish OB + slices prev bearish high!)
+    ]
+    for b, o, h, l, c, v in today_bars:
+        rows.append({
+            "timestamp": cur_day + timedelta(minutes=5 * b),
+            "open": o,
+            "high": h,
+            "low": l,
+            "close": c,
+            "volume": v,
+        })
+
+    df_s14 = pd.DataFrame(rows).set_index("timestamp")
+    strat_s14 = IntradayStrategy(
+        settings=Settings(knowledge_base_path=s14_kb, strategy_mode="balanced", pure_smc_only=True, max_stock_price=5000.0),
+        watchlist={"INFY": WatchlistItem("INFY", "NEUTRAL", 0.85, 0.85, "Pure SMC watch")},
+    )
+    ev_s14 = strat_s14.evaluate_symbol("INFY", df_s14)
+    assert ev_s14.triggered is True
+    assert ev_s14.signal is not None
+    assert ev_s14.signal.direction == "BUY"
+    assert ev_s14.signal.setup_type.startswith("KB_STRATEGY_14")
+    assert "EQL" in ev_s14.signal.catalyst

@@ -277,15 +277,16 @@ def compute_ema(series: pd.Series, period: int = 20) -> pd.Series:
 
 _KB_RULE_PRIORITY: dict[str, int] = {
     "ict_external_liquidity": 1,
-    "byr_momentum_breakout": 2,
-    "orb_breakout": 3,
-    "rvol_probability": 4,
-    "double_inverted_hammer": 5,
-    "smc_liquidity_sweep": 6,
+    "smc_eqhl_ob_fvg": 2,
+    "smc_liquidity_sweep": 3,
+    "double_inverted_hammer": 4,
+    "byr_momentum_breakout": 5,
+    "orb_breakout": 6,
+    "rvol_probability": 7,
 }
 
 _SELF_DIRECTIONAL_SMC_RULES: frozenset[str] = frozenset(
-    {"smc_liquidity_sweep", "ict_external_liquidity"}
+    {"smc_liquidity_sweep", "ict_external_liquidity", "smc_eqhl_ob_fvg"}
 )
 
 
@@ -663,7 +664,7 @@ class IntradayStrategy:
 
         setup_type: str | None = None
         orb_regime_block: str = ""
-        if orb_break and vwap_aligned and volume_confirmed:
+        if not self.settings.pure_smc_only and orb_break and vwap_aligned and volume_confirmed:
             ok_reg, reg_reason = _momentum_allowed_by_regime(direction, market_regime)
             if ok_reg:
                 setup_type = "ORB_BREAKOUT" if direction == "BUY" else "ORB_BREAKDOWN"
@@ -672,7 +673,7 @@ class IntradayStrategy:
                 logger.info("ORB signal filtered for %s: %s", sym, reg_reason)
 
         if setup_type is None:
-            # Prefer verified KB/SMC/RVOL strategies before loose VWAP_TREND fallback in balanced mode.
+            # Prefer verified KB/SMC/Price-Action strategies (and run ONLY those in pure_smc_only mode).
             kb_eval = self._evaluate_verified_kb(
                 sym=sym,
                 df=df,
@@ -689,6 +690,18 @@ class IntradayStrategy:
             )
             if kb_eval is not None:
                 return kb_eval
+
+            if self.settings.pure_smc_only:
+                return StrategyEvaluation(
+                    symbol=sym,
+                    triggered=False,
+                    reason="No SMC / Liquidity / Price Action setup triggered.",
+                    has_bullish_bias=has_bullish_bias,
+                    in_market_window=True,
+                    orb_breakout=orb_break,
+                    above_vwap=vwap_aligned,
+                    volume_confirmed=volume_confirmed,
+                )
 
             if self.settings.strategy_mode == "balanced":
                 ok_reg, reg_reason = _momentum_allowed_by_regime(direction, market_regime)
