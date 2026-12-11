@@ -112,6 +112,18 @@ def test_knowledge_base_tata_motors_10y_csv_and_preamble_parsing() -> None:
     assert is_liquid_nse_symbol("TMCV")
     assert get_symbol_sector("TMPV") == "AUTO"
 
+    basket = (
+        "HDFCBANK", "ICICIBANK", "AXISBANK", "BAJFINANCE", "HOMEFIRST",
+        "BSE", "DIXON", "ADANIPORTS", "CUMMINSIND", "FORTIS",
+        "INDGN", "COFORGE", "GAIL", "CROMPTON", "JPL",
+    )
+    for sym in basket:
+        assert sym in kb_map, f"{sym} missing from knowledge_base.md"
+        assert is_liquid_nse_symbol(sym), f"{sym} missing from liquid universe"
+        df_sym = load_daily_history(sym)
+        assert not df_sym.empty, f"{sym} daily history empty"
+        assert len(df_sym) >= 20, f"{sym} daily history too short"
+
 
 def test_shoonya_daily_series_sync_merges_with_10y_kb(tmp_path: Path) -> None:
     kb_dir = tmp_path / "kb_hist"

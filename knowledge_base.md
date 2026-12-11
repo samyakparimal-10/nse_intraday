@@ -2,6 +2,21 @@
 - **Active Datasets (`core/daily_context.py`):**
   - `TATAMOTORS` / `TMPV` -> `knowledge_base/historical/TMPV_1d.csv` (`2016-12-12` to `2026-12-10`, `2,471` trading days; 10Y High `1179.00`, 10Y Low `63.50`, Latest Close `258.00`; auto-synced with live Shoonya `get_daily_price_series` into `data/historical/`)
   - `TMCV` -> `knowledge_base/historical/TMCV_1d.csv` (`2025-11-12` to `2026-12-10`, `267` trading days; Commercial Vehicles post-demerger; Latest Close `416.60`)
+  - `HDFCBANK` -> `knowledge_base/historical/HDFCBANK_1d.csv` (`2016-12-12` to `2026-12-11`, `2,472` trading days; Latest Close `869.65`)
+  - `ICICIBANK` -> `knowledge_base/historical/ICICIBANK_1d.csv` (`2016-12-12` to `2026-12-11`, `2,472` trading days; Latest Close `1674.70`)
+  - `AXISBANK` -> `knowledge_base/historical/AXISBANK_1d.csv` (`2016-12-12` to `2026-12-11`, `2,472` trading days; Latest Close `1460.40`)
+  - `BAJFINANCE` -> `knowledge_base/historical/BAJFINANCE_1d.csv` (`2016-12-12` to `2026-12-11`, `2,472` trading days; Latest Close `1096.10`)
+  - `HOMEFIRST` -> `knowledge_base/historical/HOMEFIRST_1d.csv` (`2021-02-03` to `2026-12-11`, `1,447` trading days; Latest Close `927.60`)
+  - `BSE` -> `knowledge_base/historical/BSE_1d.csv` (`2017-02-03` to `2026-12-11`, `2,434` trading days; Latest Close `4094.00`)
+  - `DIXON` -> `knowledge_base/historical/DIXON_1d.csv` (`2017-09-18` to `2026-12-11`, `2,281` trading days; Latest Close `12501.00`)
+  - `ADANIPORTS` -> `knowledge_base/historical/ADANIPORTS_1d.csv` (`2016-12-12` to `2026-12-11`, `2,472` trading days; Latest Close `1873.90`)
+  - `CUMMINSIND` -> `knowledge_base/historical/CUMMINSIND_1d.csv` (`2016-12-12` to `2026-12-11`, `2,472` trading days; Latest Close `4266.50`)
+  - `FORTIS` -> `knowledge_base/historical/FORTIS_1d.csv` (`2016-12-12` to `2026-12-11`, `2,472` trading days; Latest Close `873.40`)
+  - `INDGN` -> `knowledge_base/historical/INDGN_1d.csv` (`2024-05-13` to `2026-12-11`, `641` trading days; Latest Close `688.85`)
+  - `COFORGE` -> `knowledge_base/historical/COFORGE_1d.csv` (`2016-12-12` to `2026-12-11`, `2,472` trading days; Latest Close `2261.70`)
+  - `GAIL` -> `knowledge_base/historical/GAIL_1d.csv` (`2016-12-12` to `2026-12-11`, `2,472` trading days; Latest Close `200.35`)
+  - `CROMPTON` -> `knowledge_base/historical/CROMPTON_1d.csv` (`2016-12-12` to `2026-12-11`, `2,472` trading days; Latest Close `203.30`)
+  - `JPL` -> `knowledge_base/historical/JPL_1d.csv` (`2026-10-28` to `2026-12-11`, `31` trading days; Jio Platforms Ltd; Latest Close `1392.80`)
 
 ---
 
