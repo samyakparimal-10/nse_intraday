@@ -261,3 +261,77 @@ def test_dashboard_log_buffer_redaction_and_since_seq() -> None:
     newer, _ = buf.snapshot(limit=10, since_seq=entries[0]["seq"], min_level="ALL")
     assert len(newer) == 1
     assert newer[0]["level"] == "ERROR"
+
+
+def test_stock_chart_endpoint_and_multi_alert_cooldown(tmp_path: Path) -> None:
+    from datetime import timedelta
+    from core.risk_manager import RiskManager
+    from core.strategy import StrategyEvaluation, StrategySignal
+    from core.shoonya_feed import Candle
+    from main import TradingBotOrchestrator
+
+    # 1. Stock chart payload returns real points & daily context for HDFCBANK
+    cfg = Settings(
+        watchlist_path=tmp_path / "wl.json",
+        signals_db_path=tmp_path / "s.db",
+        dedup_cache_path=tmp_path / "d.json",
+        knowledge_base_path=Path("knowledge_base.md"),
+        kb_historical_dir=Path("knowledge_base/historical"),
+        dashboard_pin="1234",
+    )
+    payload = build_dashboard_payload(settings=cfg)
+    assert any(r["symbol"] == "HDFCBANK" for r in payload["market_overview"])
+
+    ctrl = BotController(settings=cfg)
+    handler_cls = make_handler(settings=cfg, html_path=Path("web/dashboard.html"), controller=ctrl)
+    out = io.BytesIO()
+    status_holder: list[int] = []
+    handler = handler_cls.__new__(handler_cls)
+    handler.path = "/api/stock-chart?symbol=HDFCBANK&range=1Y"
+    handler.headers = {"X-Dashboard-Pin": "1234"}
+    handler.rfile = io.BytesIO(b"")
+    handler.wfile = out
+    handler.send_response = lambda code, msg=None: status_holder.append(int(code))
+    handler.send_header = lambda k, v: None
+    handler.end_headers = lambda: None
+    handler.do_GET()
+    assert status_holder[0] == 200
+    chart = json.loads(out.getvalue())
+    assert chart["symbol"] == "HDFCBANK"
+    assert len(chart["points"]) > 10
+    assert chart["context"] is not None
+
+    # 2. Multi-alert per stock: blocked while OPEN, allowed after closed + cooldown, plus cap fallback alert
+    st = Settings(
+        watchlist_path=tmp_path / "wl2.json",
+        signals_db_path=tmp_path / "s2.db",
+        dedup_cache_path=tmp_path / "d2.json",
+        max_alerts_per_stock_per_day=5,
+        alert_cooldown_minutes=15,
+        max_open_trades=1,
+        send_watch_alerts_on_cap=True,
+    )
+    notifier = MagicMock()
+    tracker = SignalTracker(db_path=st.signals_db_path, settings=st)
+    rm = RiskManager(settings=st, dedup_cache_path=st.dedup_cache_path, signals_db_path=st.signals_db_path)
+    bot = TradingBotOrchestrator(settings=st, headless=True, notifier=notifier, tracker=tracker, risk_manager=rm)
+
+    t0 = datetime(2026, 12, 10, 9, 35, tzinfo=IST)
+    sig1 = StrategySignal("HDFCBANK", "BUY", t0, 870.0, 865.0, 860.0, 867.0, 50000.0, 20000.0, 2.5, 4.0, 868.0, "BULLISH", 0.9, "News")
+    bot._dispatch_signal_evaluation(Candle("NSE|1", "NSE", "1", "HDFCBANK", "5m", t0, 868.0, 871.0, 867.0, 870.0, 50000.0, 10), StrategyEvaluation("HDFCBANK", True, "ok", sig1))
+    assert len(tracker.get_open_signals("2026-12-10")) == 1
+    assert notifier.send_trade_card.call_count == 1
+
+    # While HDFCBANK is OPEN, another stock hitting BUY sends a Setup Alert despite max_open_trades=1
+    sig_other = StrategySignal("ICICIBANK", "BUY", t0 + timedelta(minutes=5), 1675.0, 1670.0, 1660.0, 1672.0, 40000.0, 20000.0, 2.0, 6.0, 1671.0, "BULLISH", 0.9, "News")
+    bot._dispatch_signal_evaluation(Candle("NSE|2", "NSE", "2", "ICICIBANK", "5m", t0 + timedelta(minutes=5), 1671.0, 1676.0, 1670.0, 1675.0, 40000.0, 10), StrategyEvaluation("ICICIBANK", True, "ok", sig_other))
+    assert notifier.send_message.call_count == 1
+    assert "SETUP ALERT" in notifier.send_message.call_args.args[0]
+
+    # Close HDFCBANK trade via target hit, then 20 mins later a second BUY signal on HDFCBANK succeeds
+    tracker.on_candle("HDFCBANK", high=890.0, low=870.0, close=888.0, timestamp=t0 + timedelta(minutes=5))
+    assert len(tracker.get_open_signals("2026-12-10")) == 0
+    t2 = t0 + timedelta(minutes=20)
+    sig2 = StrategySignal("HDFCBANK", "BUY", t2, 892.0, 865.0, 860.0, 885.0, 50000.0, 20000.0, 2.5, 4.0, 888.0, "BULLISH", 0.9, "Continuation")
+    bot._dispatch_signal_evaluation(Candle("NSE|1", "NSE", "1", "HDFCBANK", "5m", t2, 889.0, 893.0, 888.0, 892.0, 50000.0, 10), StrategyEvaluation("HDFCBANK", True, "ok", sig2))
+    assert notifier.send_trade_card.call_count == 2

@@ -32,6 +32,7 @@ from urllib.parse import parse_qs, urlparse
 import requests
 
 from config.settings import IST, Settings
+from core.daily_context import compute_daily_context, load_daily_history, parse_kb_daily_datasets
 from core.db import SignalDatabase, is_postgres_url, resolve_database_url
 from core.exporter import (
     DAILY_CSV_COLUMNS,
@@ -210,7 +211,7 @@ class BotController:
 
     def start(self, mode: str = "balanced", exclude_previous: bool = False) -> tuple[bool, str]:
         """Start the live trading orchestrator in a background thread."""
-        clean_mode = mode if mode in ("strict", "balanced") else "balanced"
+        clean_mode = mode if mode in ("strict", "balanced", "pure_smc") else "balanced"
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return True, "Bot is already running."
@@ -226,7 +227,12 @@ class BotController:
 
             from main import TradingBotOrchestrator
 
-            run_settings = replace(self.base_settings, strategy_mode=clean_mode)
+            if clean_mode == "pure_smc":
+                run_settings = replace(self.base_settings, strategy_mode="balanced", pure_smc_only=True)
+            elif clean_mode == "balanced":
+                run_settings = replace(self.base_settings, strategy_mode="balanced", pure_smc_only=False)
+            else:
+                run_settings = replace(self.base_settings, strategy_mode="strict")
             bot = TradingBotOrchestrator(settings=run_settings, headless=True)
             self._bot = bot
             self._mode = clean_mode
@@ -338,6 +344,138 @@ def _restore_watchlist_from_db(cfg: Settings) -> dict[str, Any] | None:
         return None
 
 
+def _list_daily_symbols(cfg: Settings) -> list[str]:
+    """Discover all symbols with daily historical CSVs across KB and local cache."""
+    syms: list[str] = []
+    seen: set[str] = set()
+    kb_map = parse_kb_daily_datasets(cfg.knowledge_base_path)
+    for sym in kb_map:
+        if sym == "TATAMOTORS":
+            continue
+        if sym not in seen:
+            seen.add(sym)
+            syms.append(sym)
+    for folder in (cfg.daily_historical_dir, cfg.kb_historical_dir):
+        if folder.exists():
+            for csv_file in sorted(folder.glob("*_1d.csv")):
+                sym = csv_file.stem.removesuffix("_1d").upper()
+                if sym and sym not in seen:
+                    seen.add(sym)
+                    syms.append(sym)
+    return syms
+
+
+def build_market_overview(cfg: Settings) -> list[dict[str, Any]]:
+    """Build daily trend, 52W range, and S/R summary for all loaded historical stocks."""
+    overview: list[dict[str, Any]] = []
+    for sym in _list_daily_symbols(cfg):
+        try:
+            df = load_daily_history(
+                sym,
+                daily_dir=cfg.daily_historical_dir,
+                kb_dir=cfg.kb_historical_dir,
+                kb_path=cfg.knowledge_base_path,
+            )
+            if df.empty or len(df) < 2:
+                continue
+            last_close = float(df["close"].iloc[-1])
+            prev_close = float(df["close"].iloc[-2]) if len(df) >= 2 else last_close
+            day_chg = ((last_close - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
+            ctx = compute_daily_context(df, current_price=last_close, symbol=sym)
+            display_sym = "TATAMOTORS (TMPV)" if sym == "TMPV" else sym
+            overview.append(
+                {
+                    "symbol": sym,
+                    "display_symbol": display_sym,
+                    "bars_count": len(df),
+                    "start_date": str(df["date"].iloc[0]),
+                    "end_date": str(df["date"].iloc[-1]),
+                    "last_close": round(last_close, 2),
+                    "day_chg_pct": round(day_chg, 2),
+                    "ema_20": ctx.ema_20 if ctx else round(last_close, 2),
+                    "ema_50": ctx.ema_50 if ctx else round(last_close, 2),
+                    "ema_200": ctx.ema_200 if ctx else round(last_close, 2),
+                    "high_52w": ctx.high_52w if ctx else round(float(df["high"].max()), 2),
+                    "low_52w": ctx.low_52w if ctx else round(float(df["low"].min()), 2),
+                    "nearest_support": ctx.nearest_support if ctx else None,
+                    "nearest_resistance": ctx.nearest_resistance if ctx else None,
+                    "trend_regime": ctx.trend_regime if ctx else "SIDEWAYS",
+                }
+            )
+        except Exception as exc:
+            logger.debug("Market overview skipped %s: %s", sym, exc)
+    return overview
+
+
+def build_stock_chart_payload(symbol: str, range_key: str, cfg: Settings) -> dict[str, Any]:
+    """Return price + EMA20/EMA200 series for the requested historical range."""
+    sym = (symbol or "HDFCBANK").strip().upper().removesuffix("-EQ")
+    df = load_daily_history(
+        sym,
+        daily_dir=cfg.daily_historical_dir,
+        kb_dir=cfg.kb_historical_dir,
+        kb_path=cfg.knowledge_base_path,
+    )
+    if df.empty:
+        return {"symbol": sym, "range": range_key, "points": [], "context": None}
+
+    work = df.copy()
+    work["ema20"] = work["close"].ewm(span=20, adjust=False).mean()
+    work["ema200"] = work["close"].ewm(span=200, adjust=False).mean()
+
+    range_bars = {
+        "1M": 22,
+        "6M": 126,
+        "1Y": 252,
+        "5Y": 1260,
+        "10Y": len(work),
+    }.get((range_key or "1Y").upper(), 252)
+    sliced = work.tail(max(10, range_bars)).reset_index(drop=True)
+    step = max(1, len(sliced) // 220)
+    idx_list = list(range(0, len(sliced), step))
+    if idx_list and idx_list[-1] != len(sliced) - 1:
+        idx_list.append(len(sliced) - 1)
+    sampled = sliced.iloc[idx_list]
+
+    ctx = compute_daily_context(work, current_price=float(work["close"].iloc[-1]), symbol=sym)
+    last_close = float(work["close"].iloc[-1])
+    prev_close = float(work["close"].iloc[-2]) if len(work) >= 2 else last_close
+    day_chg = ((last_close - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
+
+    return {
+        "symbol": sym,
+        "display_symbol": "TATAMOTORS (TMPV)" if sym in ("TMPV", "TATAMOTORS") else sym,
+        "range": (range_key or "1Y").upper(),
+        "last_close": round(last_close, 2),
+        "day_chg_pct": round(day_chg, 2),
+        "points": [
+            {
+                "date": str(r["date"]),
+                "close": round(float(r["close"]), 2),
+                "ema20": round(float(r["ema20"]), 2),
+                "ema200": round(float(r["ema200"]), 2),
+                "volume": int(r["volume"]),
+            }
+            for _, r in sampled.iterrows()
+        ],
+        "context": {
+            "trend_regime": ctx.trend_regime,
+            "ema_20": ctx.ema_20,
+            "ema_50": ctx.ema_50,
+            "ema_200": ctx.ema_200,
+            "high_52w": ctx.high_52w,
+            "low_52w": ctx.low_52w,
+            "nearest_support": ctx.nearest_support,
+            "nearest_resistance": ctx.nearest_resistance,
+            "bars_count": ctx.bars_count,
+            "start_date": ctx.start_date,
+            "end_date": ctx.end_date,
+        }
+        if ctx
+        else None,
+    }
+
+
 def build_dashboard_payload(
     settings: Settings | None = None,
     kb_registry_path: Path = DEFAULT_KB_REGISTRY,
@@ -435,6 +573,7 @@ def build_dashboard_payload(
         "signals": signals,
         "daily_summaries": daily_summaries,
         "watchlist": watchlist_data,
+        "market_overview": build_market_overview(cfg),
         "knowledge_base": {
             "verified": verified,
             "rejected": rejected,
@@ -622,6 +761,15 @@ def make_handler(
                 self._send_json(payload)
                 return
 
+            if path == "/api/stock-chart":
+                if not self._check_pin():
+                    return
+                qs = parse_qs(urlparse(self.path).query)
+                sym = (qs.get("symbol") or ["HDFCBANK"])[0]
+                rng = (qs.get("range") or ["1Y"])[0]
+                self._send_json(build_stock_chart_payload(sym, rng, settings))
+                return
+
             if path == "/api/export/daily.csv":
                 if not self._check_pin():
                     return
@@ -702,6 +850,30 @@ def make_handler(
                     return
                 ok, msg = bot_ctrl.stop()
                 self._send_json({"ok": ok, "message": msg, "bot": bot_ctrl.get_status()})
+                return
+
+            if path == "/api/watchlist/refresh":
+                if not self._check_pin():
+                    return
+                try:
+                    from core.premarket_ai import run_premarket_pipeline
+
+                    result = run_premarket_pipeline(
+                        sources_path=settings.sources_path,
+                        output_path=settings.watchlist_path,
+                        liquid_only=settings.liquid_universe_only,
+                        exclude_sectors=settings.exclude_sectors,
+                    )
+                    if settings.database_url and settings.watchlist_path.exists():
+                        db = SignalDatabase(
+                            db_path=settings.signals_db_path,
+                            database_url=settings.database_url,
+                        )
+                        db.init_schema()
+                        db.save_kv("watchlist_today", settings.watchlist_path.read_text(encoding="utf-8"))
+                    self._send_json({"ok": True, "count": len(result.get("watchlist", [])), "result": result})
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
                 return
 
             self._send_bytes(b"Not Found", "text/plain; charset=utf-8", HTTPStatus.NOT_FOUND)

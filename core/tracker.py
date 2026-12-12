@@ -214,9 +214,44 @@ class SignalTracker:
             return out
 
     def log_signal(self, plan: TradePlan) -> TrackedSignal | None:
-        """Persist a new TradePlan as OPEN. Returns None if duplicate for (symbol, date_ist)."""
-        sig_ts = _ensure_ist(plan.timestamp).isoformat(timespec="seconds")
+        """Persist a new TradePlan as OPEN, enforcing max alerts/day, open-trade lock, and cooldown."""
+        sig_dt = _ensure_ist(plan.timestamp)
+        sig_ts = sig_dt.isoformat(timespec="seconds")
         now_str = datetime.now(IST).isoformat(timespec="seconds")
+        max_per_day = max(1, int(getattr(self.settings, "max_alerts_per_stock_per_day", 1)))
+        cooldown_mins = max(0, int(getattr(self.settings, "alert_cooldown_minutes", 15)))
+
+        existing = self._db.fetch_signals(date_ist=plan.date_ist, symbol=plan.symbol)
+        if max_per_day <= 1:
+            if existing:
+                logger.info("Signal already logged for %s on %s; skipping duplicate DB insert.", plan.symbol, plan.date_ist)
+                return None
+        else:
+            if any(str(r.get("status", "")).upper() == STATUS_OPEN for r in existing):
+                logger.info("Signal skipped for %s on %s: prior signal still OPEN.", plan.symbol, plan.date_ist)
+                return None
+            if len(existing) >= max_per_day:
+                logger.info(
+                    "Daily max alerts (%d/%d) reached for %s on %s.",
+                    len(existing),
+                    max_per_day,
+                    plan.symbol,
+                    plan.date_ist,
+                )
+                return None
+            if cooldown_mins > 0 and existing:
+                latest_prev: datetime | None = None
+                for row in existing:
+                    try:
+                        ts_prev = _ensure_ist(datetime.fromisoformat(str(row.get("signal_time_ist", ""))))
+                        if latest_prev is None or ts_prev > latest_prev:
+                            latest_prev = ts_prev
+                    except ValueError:
+                        continue
+                if latest_prev is not None and (sig_dt - latest_prev).total_seconds() < cooldown_mins * 60:
+                    logger.info("Signal cooldown active for %s (%dm required).", plan.symbol, cooldown_mins)
+                    return None
+
         sim_qty = (
             int(plan.suggested_qty)
             if (self.simulated_risk_per_trade is None and plan.margin_used > 0 and plan.suggested_qty >= 1)

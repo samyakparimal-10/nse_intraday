@@ -43,7 +43,13 @@ services:
       - key: MAX_TRADES_PER_DAY
         value: "0"
       - key: MAX_OPEN_TRADES
-        value: "2"
+        value: "5"
+      - key: MAX_ALERTS_PER_STOCK_PER_DAY
+        value: "5"
+      - key: ALERT_COOLDOWN_MINUTES
+        value: "15"
+      - key: SEND_WATCH_ALERTS_ON_CAP
+        value: "true"
       - key: DAILY_MAX_LOSS_R
         value: "0"
       - key: MAX_SECTOR_POSITIONS
@@ -53,15 +59,15 @@ services:
       - key: ICT_SLOT_ALLOC_PCT
         value: "0.75"
       - key: MIN_ORDER_VALUE_INR
-        value: "2000"
+        value: "0"
       - key: ENFORCE_WALLET_CASH_CAP
-        value: "true"
+        value: "false"
       - key: NIFTY_REGIME_FILTER
         value: "true"
       - key: LIQUID_UNIVERSE_ONLY
         value: "true"
       - key: PURE_SMC_ONLY
-        value: "true"
+        value: "false"
       - key: ENABLE_BREAKEVEN_LOCK
         value: "false"
       - key: LIVE_COST_PCT

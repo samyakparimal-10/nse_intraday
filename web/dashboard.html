@@ -797,13 +797,16 @@
 
       <div class="bot-action-group">
         <select id="botModeSelect" class="pill-btn" aria-label="Strategy mode">
-          <option value="balanced">Balanced Mode</option>
+          <option value="balanced">Balanced Mode (All Signals)</option>
           <option value="strict">Strict ORB Mode</option>
+          <option value="pure_smc">Pure SMC Only</option>
         </select>
         <button class="pill-btn" id="shoonyaDrawerBtn" type="button">🔑 Shoonya Login</button>
         <button class="pill-btn pill-btn-green" id="botToggleBtn" type="button">▶ Start Bot</button>
       </div>
     </section>
+
+    <div class="shoonya-error-box" id="dashboardErrorBox" role="alert" style="margin-bottom: 12px;"></div>
 
     <!-- Daily Shoonya OAuth Drawer (Phone & Render friendly) -->
     <section class="shoonya-drawer" id="shoonyaDrawer" aria-label="Shoonya OAuth Login">
@@ -902,6 +905,27 @@
             <svg id="equitySvg" class="chart-box" viewBox="0 0 360 150" role="img" aria-label="P&amp;L curve"></svg>
           </div>
 
+          <div class="card">
+            <div class="card-header" style="flex-wrap: wrap; gap: 8px;">
+              <div>
+                <h2 class="card-title" id="stockChartTitle">Historical Price &amp; Trend Chart</h2>
+                <p class="muted-caption tabular" id="stockChartMeta" style="margin-top: 2px;">Loading tracked stock...</p>
+              </div>
+              <div style="display: flex; gap: 6px; flex-wrap: wrap; align-items: center;">
+                <select id="stockSelect" class="pill-btn" aria-label="Select stock for chart"></select>
+                <div id="stockRangePills" style="display: flex; gap: 4px;">
+                  <button type="button" class="pill-btn range-btn" data-range="1M" style="padding: 4px 10px; font-size: 0.78rem;">1M</button>
+                  <button type="button" class="pill-btn range-btn" data-range="6M" style="padding: 4px 10px; font-size: 0.78rem;">6M</button>
+                  <button type="button" class="pill-btn range-btn pill-btn-dark" data-range="1Y" style="padding: 4px 10px; font-size: 0.78rem;">1Y</button>
+                  <button type="button" class="pill-btn range-btn" data-range="5Y" style="padding: 4px 10px; font-size: 0.78rem;">5Y</button>
+                  <button type="button" class="pill-btn range-btn" data-range="10Y" style="padding: 4px 10px; font-size: 0.78rem;">10Y</button>
+                </div>
+              </div>
+            </div>
+            <div id="stockChartLevels" style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px;"></div>
+            <svg id="stockChartSvg" class="chart-box" viewBox="0 0 540 190" style="height: 190px;" role="img" aria-label="Stock historical price chart"></svg>
+          </div>
+
           <div class="section-heading">
             <h2 id="cardsHeading">Selected Day's Trades</h2>
             <span class="badge badge-dark tabular" id="cardsCountBadge">0 trades</span>
@@ -969,6 +993,34 @@
             </div>
             <div class="quick-list" id="miniWatchlist"></div>
           </div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top: 18px;">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Tracked NSE Stocks — Daily Trend &amp; Buy/Sell Levels</h2>
+            <p class="muted-caption" style="margin-top: 4px;">Click any stock row to plot its historical chart, EMAs, and Support / Resistance above.</p>
+          </div>
+          <span class="badge badge-soft tabular" id="marketOverviewCountBadge">0 stocks</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Stock</th>
+                <th>Close (₹)</th>
+                <th>Day %</th>
+                <th>Macro Trend</th>
+                <th>EMA 20</th>
+                <th>EMA 200</th>
+                <th>52W Range</th>
+                <th>Support / Resistance</th>
+                <th>History</th>
+              </tr>
+            </thead>
+            <tbody id="marketOverviewBody"></tbody>
+          </table>
         </div>
       </div>
     </main>
@@ -1051,9 +1103,12 @@
     <!-- TAB 4: AI WATCHLIST -->
     <section id="tab-watchlist" class="view-panel">
       <div class="card">
-        <div class="card-header">
+        <div class="card-header" style="flex-wrap: wrap; gap: 8px;">
           <h2 class="card-title">Pre-Market AI Watchlist</h2>
-          <span class="badge badge-soft" id="wlMetaBadge">—</span>
+          <div style="display: flex; gap: 8px; align-items: center;">
+            <span class="badge badge-soft" id="wlMetaBadge">—</span>
+            <button class="pill-btn pill-btn-dark" id="refreshWatchlistBtn" type="button">↻ Refresh AI Watchlist</button>
+          </div>
         </div>
         <div class="table-wrap">
           <table>
@@ -1179,6 +1234,8 @@
       logLatestSeq: 0,
       logSearch: "",
       logLevel: "ALL",
+      chartSymbol: "HDFCBANK",
+      chartRange: "1Y",
     };
 
     const inrFmt = new Intl.NumberFormat("en-IN", {
@@ -1680,28 +1737,223 @@
       }
     }
 
+    function setDashboardError(message) {
+      const box = document.getElementById("dashboardErrorBox");
+      if (!box) return;
+      if (message) {
+        box.textContent = String(message);
+        box.classList.add("visible");
+      } else {
+        box.textContent = "";
+        box.classList.remove("visible");
+      }
+    }
+
+    function renderStockChart(payload) {
+      const svg = document.getElementById("stockChartSvg");
+      const metaEl = document.getElementById("stockChartMeta");
+      const lvlsEl = document.getElementById("stockChartLevels");
+      if (!svg || !metaEl || !lvlsEl) return;
+
+      svg.replaceChildren();
+      lvlsEl.replaceChildren();
+      const points = (payload && payload.points) || [];
+      const ctx = payload && payload.context;
+      if (!points.length) {
+        metaEl.textContent = "No historical data loaded for this symbol.";
+        return;
+      }
+
+      const lastPt = points[points.length - 1];
+      const chg = Number(payload.day_chg_pct || 0);
+      const chgStr = `${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%`;
+      metaEl.textContent = `${payload.display_symbol || payload.symbol} • Close ₹${inrFmt.format(Number(payload.last_close || lastPt.close))} (${chgStr}) • ${points[0].date} → ${lastPt.date}`;
+
+      if (ctx) {
+        const trendCls = ctx.trend_regime === "UPTREND" ? "badge-green" : (ctx.trend_regime === "DOWNTREND" ? "badge-red" : "badge-warn");
+        lvlsEl.append(
+          el("span", `badge ${trendCls}`, ctx.trend_regime),
+          el("span", "badge badge-soft tabular", `EMA20: ₹${inrFmt.format(ctx.ema_20)}`),
+          el("span", "badge badge-soft tabular", `EMA200: ₹${inrFmt.format(ctx.ema_200)}`),
+          el("span", "badge badge-soft tabular", `52W: ₹${inrFmt.format(ctx.low_52w)}–₹${inrFmt.format(ctx.high_52w)}`),
+        );
+        if (ctx.nearest_support != null && ctx.nearest_resistance != null) {
+          lvlsEl.append(el("span", "badge badge-indigo tabular", `S/R: ₹${inrFmt.format(ctx.nearest_support)} / ₹${inrFmt.format(ctx.nearest_resistance)}`));
+        }
+      }
+
+      const ns = "http://www.w3.org/2000/svg";
+      const w = 540, h = 190, padL = 52, padR = 14, padT = 14, padB = 24;
+      const pw = w - padL - padR, ph = h - padT - padB;
+      const vals = [];
+      for (const p of points) {
+        vals.push(Number(p.close), Number(p.ema20));
+        if (Number(p.ema200) > 0) vals.push(Number(p.ema200));
+      }
+      const minV = Math.min(...vals);
+      const maxV = Math.max(...vals);
+      const span = maxV - minV || 1;
+      const toX = (i) => padL + (i / Math.max(points.length - 1, 1)) * pw;
+      const toY = (v) => padT + ph - ((v - minV) / span) * ph;
+
+      for (let k = 0; k <= 4; k++) {
+        const val = minV + (span * k) / 4;
+        const y = toY(val);
+        const grid = document.createElementNS(ns, "line");
+        grid.setAttribute("x1", padL);
+        grid.setAttribute("x2", w - padR);
+        grid.setAttribute("y1", y.toFixed(1));
+        grid.setAttribute("y2", y.toFixed(1));
+        grid.setAttribute("stroke", "rgba(23,21,19,0.08)");
+        svg.appendChild(grid);
+
+        const lbl = document.createElementNS(ns, "text");
+        lbl.setAttribute("x", padL - 6);
+        lbl.setAttribute("y", (y + 3).toFixed(1));
+        lbl.setAttribute("text-anchor", "end");
+        lbl.setAttribute("fill", "#6d655e");
+        lbl.setAttribute("font-size", "9");
+        lbl.textContent = `₹${Math.round(val).toLocaleString("en-IN")}`;
+        svg.appendChild(lbl);
+      }
+
+      const mkPath = (field, color, width, dash = "") => {
+        const d = points.map((p, i) => `${i === 0 ? "M" : "L"}${toX(i).toFixed(1)},${toY(Number(p[field])).toFixed(1)}`).join(" ");
+        const path = document.createElementNS(ns, "path");
+        path.setAttribute("d", d);
+        path.setAttribute("fill", "none");
+        path.setAttribute("stroke", color);
+        path.setAttribute("stroke-width", String(width));
+        if (dash) path.setAttribute("stroke-dasharray", dash);
+        svg.appendChild(path);
+      };
+
+      mkPath("ema200", "#b42318", 1.2, "4 3");
+      mkPath("ema20", "#8c5a00", 1.3, "");
+      mkPath("close", "#16794c", 2.2, "");
+
+      const xTicks = [0, Math.floor((points.length - 1) / 2), points.length - 1];
+      for (const idx of xTicks) {
+        const xl = document.createElementNS(ns, "text");
+        xl.setAttribute("x", toX(idx).toFixed(1));
+        xl.setAttribute("y", h - 6);
+        xl.setAttribute("text-anchor", idx === 0 ? "start" : (idx === points.length - 1 ? "end" : "middle"));
+        xl.setAttribute("fill", "#6d655e");
+        xl.setAttribute("font-size", "9");
+        xl.textContent = points[idx].date;
+        svg.appendChild(xl);
+      }
+    }
+
+    async function loadStockChart() {
+      try {
+        const qs = new URLSearchParams({ symbol: state.chartSymbol || "HDFCBANK", range: state.chartRange || "1Y" });
+        const res = await fetch(`/api/stock-chart?${qs.toString()}`, { headers: authHeaders() });
+        if (!res.ok) return;
+        const payload = await res.json();
+        renderStockChart(payload);
+      } catch (_err) {
+        // non-blocking chart update
+      }
+    }
+
+    function renderMarketOverview() {
+      const rows = (state.data && state.data.market_overview) || [];
+      const countBadge = document.getElementById("marketOverviewCountBadge");
+      const tbody = document.getElementById("marketOverviewBody");
+      const sel = document.getElementById("stockSelect");
+      if (!tbody || !sel || !countBadge) return;
+
+      countBadge.textContent = `${rows.length} stocks`;
+      const prevSel = sel.value || state.chartSymbol;
+      sel.replaceChildren();
+      for (const r of rows) {
+        const opt = el("option", "", r.display_symbol || r.symbol);
+        opt.value = r.symbol;
+        sel.appendChild(opt);
+      }
+      if (rows.length) {
+        const exists = rows.some((r) => r.symbol === prevSel);
+        state.chartSymbol = exists ? prevSel : rows[0].symbol;
+        sel.value = state.chartSymbol;
+      }
+
+      tbody.replaceChildren();
+      for (const r of rows) {
+        const tr = document.createElement("tr");
+        tr.className = "clickable-row";
+        tr.title = `Click to plot ${r.display_symbol || r.symbol}`;
+        const chg = Number(r.day_chg_pct || 0);
+        const trendCls = r.trend_regime === "UPTREND" ? "badge badge-green" : (r.trend_regime === "DOWNTREND" ? "badge badge-red" : "badge badge-warn");
+        const srTxt = (r.nearest_support != null && r.nearest_resistance != null)
+          ? `₹${inrFmt.format(r.nearest_support)} / ₹${inrFmt.format(r.nearest_resistance)}`
+          : "—";
+        const cols = [
+          r.display_symbol || r.symbol,
+          `₹${inrFmt.format(r.last_close)}`,
+          `${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%`,
+          null,
+          `₹${inrFmt.format(r.ema_20)}`,
+          `₹${inrFmt.format(r.ema_200)}`,
+          `₹${inrFmt.format(r.low_52w)} – ₹${inrFmt.format(r.high_52w)}`,
+          srTxt,
+          `${r.bars_count}d`,
+        ];
+        cols.forEach((v, idx) => {
+          const td = document.createElement("td");
+          if (idx > 0 && idx !== 3) td.className = "tabular";
+          if (idx === 0) td.style.fontWeight = "700";
+          if (idx === 2) td.classList.add(chg >= 0 ? "kpi-pos" : "kpi-neg");
+          if (idx === 3) {
+            td.appendChild(el("span", trendCls, r.trend_regime));
+          } else {
+            td.textContent = String(v);
+          }
+          tr.appendChild(td);
+        });
+        tr.addEventListener("click", () => {
+          state.chartSymbol = r.symbol;
+          sel.value = r.symbol;
+          loadStockChart();
+          document.getElementById("stockChartSvg").scrollIntoView({ behavior: "smooth", block: "center" });
+        });
+        tbody.appendChild(tr);
+      }
+    }
+
     function renderAll() {
       if (!state.data) return;
       renderControlBar();
       renderOverview();
+      renderMarketOverview();
       renderTables();
     }
 
     async function loadDashboard() {
       syncCsvLinks();
-      const res = await fetch("/api/dashboard", { headers: authHeaders() });
-      if (res.status === 401) {
-        document.getElementById("pinOverlay").classList.add("open");
-        return;
+      try {
+        const res = await fetch("/api/dashboard", { headers: authHeaders() });
+        if (res.status === 401) {
+          document.getElementById("pinOverlay").classList.add("open");
+          return;
+        }
+        if (!res.ok) {
+          setDashboardError(`Dashboard API error (HTTP ${res.status}). Retrying automatically...`);
+          return;
+        }
+        setDashboardError("");
+        document.getElementById("pinOverlay").classList.remove("open");
+        state.data = await res.json();
+        const days = state.data.daily_summaries || [];
+        if (state.selectedDate === null) {
+          state.selectedDate = days.length ? days[0].date_ist : "ALL";
+        }
+        document.getElementById("lastUpdatedBadge").textContent = `${state.data.generated_at_ist.slice(11, 16)} IST`;
+        renderAll();
+        await loadStockChart();
+      } catch (err) {
+        setDashboardError(`Could not load dashboard data: ${err && err.message ? err.message : "Network error"}`);
       }
-      document.getElementById("pinOverlay").classList.remove("open");
-      state.data = await res.json();
-      const days = state.data.daily_summaries || [];
-      if (state.selectedDate === null) {
-        state.selectedDate = days.length ? days[0].date_ist : "ALL";
-      }
-      document.getElementById("lastUpdatedBadge").textContent = `${state.data.generated_at_ist.slice(11, 16)} IST`;
-      renderAll();
     }
 
     document.querySelectorAll(".nav-tab").forEach((btn) => {
@@ -1725,6 +1977,41 @@
     document.getElementById("refreshBtn").addEventListener("click", async () => {
       await loadDashboard();
       showToast("Refreshed live data");
+    });
+
+    document.getElementById("stockSelect").addEventListener("change", (e) => {
+      state.chartSymbol = e.target.value;
+      loadStockChart();
+    });
+
+    document.querySelectorAll(".range-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".range-btn").forEach((b) => b.classList.remove("pill-btn-dark"));
+        btn.classList.add("pill-btn-dark");
+        state.chartRange = btn.dataset.range || "1Y";
+        loadStockChart();
+      });
+    });
+
+    document.getElementById("refreshWatchlistBtn").addEventListener("click", async () => {
+      const btn = document.getElementById("refreshWatchlistBtn");
+      btn.disabled = true;
+      btn.textContent = "Scanning...";
+      try {
+        const res = await fetch("/api/watchlist/refresh", { method: "POST", headers: authHeaders() });
+        const body = await res.json();
+        if (res.ok && body.ok) {
+          showToast(`AI Watchlist updated (${body.count || 0} stocks)`);
+          await loadDashboard();
+        } else {
+          showToast(body.error || "Watchlist scan failed");
+        }
+      } catch (_err) {
+        showToast("Network error refreshing watchlist");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "↻ Refresh AI Watchlist";
+      }
     });
 
     document.getElementById("jumpDailyBtn").addEventListener("click", () => switchTab("daily"));

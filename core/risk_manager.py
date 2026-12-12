@@ -179,6 +179,8 @@ class RiskManager:
 
         self._lock = threading.RLock()
         self._alerted_by_date: dict[str, set[str]] = {}
+        self._alerted_counts: dict[str, dict[str, int]] = {}
+        self._last_alert_ts: dict[str, dict[str, datetime]] = {}
         self.last_block_reason: str = ""
         self._load_persisted_state()
 
@@ -356,10 +358,53 @@ class RiskManager:
         with self._lock:
             self.last_block_reason = ""
             day_set = self._alerted_by_date.setdefault(date_ist, set())
-            if sym in day_set:
-                self.last_block_reason = f"Duplicate alert blocked for {sym} on {date_ist}."
-                logger.info(self.last_block_reason)
-                return None
+            day_counts = self._alerted_counts.setdefault(date_ist, {})
+            day_ts = self._last_alert_ts.setdefault(date_ist, {})
+            max_per_day = max(1, int(getattr(self.settings, "max_alerts_per_stock_per_day", 1)))
+            cooldown_mins = max(0, int(getattr(self.settings, "alert_cooldown_minutes", 15)))
+            sig_ts_ist = (
+                signal.timestamp.astimezone(IST)
+                if signal.timestamp.tzinfo
+                else signal.timestamp.replace(tzinfo=IST)
+            )
+
+            if max_per_day <= 1:
+                if sym in day_set:
+                    self.last_block_reason = f"Duplicate alert blocked for {sym} on {date_ist}."
+                    logger.info(self.last_block_reason)
+                    return None
+            else:
+                db = SignalDatabase(db_path=self.signals_db_path, database_url=self.database_url)
+                sym_rows: list[dict] = []
+                try:
+                    sym_rows = db.fetch_signals(date_ist=date_ist, symbol=sym)
+                except Exception:
+                    sym_rows = []
+                if any(str(r.get("status", "")).upper() == "OPEN" for r in sym_rows):
+                    self.last_block_reason = f"Active OPEN trade already running for {sym} on {date_ist}."
+                    logger.info(self.last_block_reason)
+                    return None
+                eff_count = max(len(sym_rows), day_counts.get(sym, 0))
+                if eff_count >= max_per_day:
+                    self.last_block_reason = f"Daily alert cap ({eff_count}/{max_per_day}) reached for {sym} on {date_ist}."
+                    logger.info(self.last_block_reason)
+                    return None
+                last_seen = day_ts.get(sym)
+                for row in sym_rows:
+                    try:
+                        row_ts = datetime.fromisoformat(str(row.get("signal_time_ist", "")))
+                        if row_ts.tzinfo is None:
+                            row_ts = row_ts.replace(tzinfo=IST)
+                        if last_seen is None or row_ts > last_seen:
+                            last_seen = row_ts
+                    except ValueError:
+                        continue
+                if cooldown_mins > 0 and last_seen is not None:
+                    elapsed = (sig_ts_ist - last_seen).total_seconds()
+                    if elapsed < cooldown_mins * 60:
+                        self.last_block_reason = f"Cooldown active for {sym} ({int(elapsed // 60)}m/{cooldown_mins}m)."
+                        logger.info(self.last_block_reason)
+                        return None
 
             ok_guard, guard_reason = self.check_portfolio_guardrails(sym, signal.direction, date_ist)
             if not ok_guard:
@@ -426,6 +471,8 @@ class RiskManager:
                 return None
 
             day_set.add(sym)
+            day_counts[sym] = day_counts.get(sym, 0) + 1
+            day_ts[sym] = sig_ts_ist
             self._save_dedup_cache()
 
         return TradePlan(

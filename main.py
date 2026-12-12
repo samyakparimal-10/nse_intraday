@@ -121,6 +121,7 @@ class TradingBotOrchestrator:
         self._feed: ShoonyaWebSocketFeed | None = None
         self._silent_tester_thread: threading.Thread | None = None
         self._daily_halt_notified_date: str = ""
+        self._watch_alert_last_ts: dict[str, datetime] = {}
         self._stop_event = threading.Event()
 
     def start_silent_tester(self, api: Any = None) -> threading.Thread | None:
@@ -258,6 +259,43 @@ class TradingBotOrchestrator:
             if "Daily loss limit reached" in reason and self._daily_halt_notified_date != date_str:
                 self._daily_halt_notified_date = date_str
                 self.notifier.send_message(f"🛑 <b>PORTFOLIO KILL-SWITCH ACTIVE</b>\n{reason}")
+            elif (
+                getattr(self.settings, "send_watch_alerts_on_cap", True)
+                and any(
+                    k in reason
+                    for k in ("Max concurrent open trades", "below min allocation", "Sector correlation cap", "Daily max trades")
+                )
+            ):
+                sig = ev.signal
+                sig_ts = sig.timestamp.astimezone(IST) if sig.timestamp.tzinfo else sig.timestamp.replace(tzinfo=IST)
+                cooldown_sec = max(1, int(getattr(self.settings, "alert_cooldown_minutes", 15))) * 60
+                last_sent = self._watch_alert_last_ts.get(sig.symbol)
+                if last_sent is None or (sig_ts - last_sent).total_seconds() >= cooldown_sec:
+                    try:
+                        entry, sl, tgt, *_ = self.risk_manager.calculate_levels(
+                            entry_price=sig.entry_price,
+                            atr=sig.atr,
+                            direction=sig.direction,
+                        )
+                        if sig.suggested_stop_loss and sig.suggested_target_price:
+                            sl = sig.suggested_stop_loss
+                            tgt = sig.suggested_target_price
+                    except Exception:
+                        entry, sl, tgt = sig.entry_price, sig.entry_price, sig.entry_price
+                    import html as html_mod
+
+                    badge = "🟢" if sig.direction == "BUY" else "🔴"
+                    self._watch_alert_last_ts[sig.symbol] = sig_ts
+                    self.notifier.send_message(
+                        f"{badge} <b>NSE {html_mod.escape(sig.direction)} SETUP ALERT</b>\n"
+                        f"<b>{html_mod.escape(sig.symbol)}</b> | [{html_mod.escape(sig.setup_type)}] | {sig_ts.strftime('%H:%M IST')}\n\n"
+                        f"• <b>Entry:</b> ₹{entry:,.2f}\n"
+                        f"• <b>Stop-Loss:</b> ₹{sl:,.2f}\n"
+                        f"• <b>Target:</b> ₹{tgt:,.2f}\n"
+                        f"• <b>Volume:</b> {sig.volume_ratio:.2f}x | <b>VWAP:</b> ₹{sig.vwap:,.2f}\n"
+                        f"• <i>{html_mod.escape(sig.catalyst[:160])}</i>\n"
+                        f"<i>Note: Paper ledger slot cap active ({html_mod.escape(reason)})</i>"
+                    )
             return
 
         tracked = self.tracker.log_signal(plan)

@@ -285,26 +285,33 @@ class TelegramNotifier:
             logger.info("Telegram disabled; skipping message send.")
             return False
 
+        text_to_send = text if len(text) <= 4000 else (text[:3950] + "\n<i>...(truncated)</i>")
         url = f"https://api.telegram.org/bot{self.config.bot_token}/sendMessage"
         payload = {
             "chat_id": self.config.chat_id,
-            "text": text,
+            "text": text_to_send,
             "parse_mode": parse_mode,
             "disable_web_page_preview": True,
         }
-        try:
-            resp = self._session.post(url, json=payload, timeout=15)
-            if resp.status_code >= 400:
-                logger.warning("Telegram sendMessage failed with HTTP %d.", resp.status_code)
+        for attempt in range(2):
+            try:
+                resp = self._session.post(url, json=payload, timeout=15)
+                if resp.status_code >= 500 and attempt == 0:
+                    continue
+                if resp.status_code >= 400:
+                    logger.warning("Telegram sendMessage failed with HTTP %d: %s", resp.status_code, resp.text[:200])
+                    return False
+                data = resp.json()
+                if not isinstance(data, dict) or not data.get("ok"):
+                    logger.warning("Telegram API returned non-ok response: %s", data.get("description") if isinstance(data, dict) else data)
+                    return False
+                return True
+            except Exception as exc:
+                if attempt == 0:
+                    continue
+                logger.warning("Telegram sendMessage error (%s).", type(exc).__name__)
                 return False
-            data = resp.json()
-            if not isinstance(data, dict) or not data.get("ok"):
-                logger.warning("Telegram API returned non-ok response: %s", data.get("description") if isinstance(data, dict) else data)
-                return False
-            return True
-        except Exception as exc:
-            logger.warning("Telegram sendMessage error (%s).", type(exc).__name__)
-            return False
+        return False
 
     def send_trade_card(
         self,

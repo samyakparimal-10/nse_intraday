@@ -60,6 +60,8 @@ class Settings:
     risk_reward_ratio: float = 2.0
     tick_size: float = 0.05
     max_alerts_per_stock_per_day: int = 1
+    alert_cooldown_minutes: int = 15
+    send_watch_alerts_on_cap: bool = True
     stock_stale_minutes: int = 60
     min_stock_price: float = 0.0
     max_stock_price: float = 0.0
@@ -106,6 +108,9 @@ class Settings:
             dashboard_pin=os.getenv("DASHBOARD_PIN", "").strip(),
             keepalive_url=(os.getenv("KEEPALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/"),
             min_stock_price=float(os.getenv("MIN_STOCK_PRICE", "100")),
+            max_alerts_per_stock_per_day=int(os.getenv("MAX_ALERTS_PER_STOCK_PER_DAY", "5")),
+            alert_cooldown_minutes=int(os.getenv("ALERT_COOLDOWN_MINUTES", "15")),
+            send_watch_alerts_on_cap=_env_bool("SEND_WATCH_ALERTS_ON_CAP", True),
             stock_stale_minutes=int(os.getenv("STOCK_STALE_MINUTES", "60")),
             max_stock_price=float(os.getenv("MAX_STOCK_PRICE", "5000")),
             max_capital_per_trade=float(os.getenv("MAX_CAPITAL_PER_TRADE", "2000")),

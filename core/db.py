@@ -114,10 +114,15 @@ class SignalDatabase:
                                 simulated_qty INTEGER NOT NULL DEFAULT 1,
                                 simulated_pnl DOUBLE PRECISION,
                                 setup_type TEXT NOT NULL DEFAULT 'ORB_BREAKOUT',
-                                created_at_ist TEXT NOT NULL,
-                                UNIQUE(symbol, date_ist)
+                                created_at_ist TEXT NOT NULL
                             )
                             """
+                        )
+                        cur.execute(
+                            "ALTER TABLE signals DROP CONSTRAINT IF EXISTS signals_symbol_date_ist_key"
+                        )
+                        cur.execute(
+                            "CREATE INDEX IF NOT EXISTS idx_signals_sym_date ON signals (symbol, date_ist)"
                         )
                         cur.execute(
                             """
@@ -159,8 +164,7 @@ class SignalDatabase:
                         simulated_qty INTEGER NOT NULL DEFAULT 1,
                         simulated_pnl REAL,
                         setup_type TEXT NOT NULL DEFAULT 'ORB_BREAKOUT',
-                        created_at_ist TEXT NOT NULL,
-                        UNIQUE(symbol, date_ist)
+                        created_at_ist TEXT NOT NULL
                     )
                     """
                 )
@@ -169,6 +173,66 @@ class SignalDatabase:
                     conn.execute(
                         "ALTER TABLE signals ADD COLUMN setup_type TEXT NOT NULL DEFAULT 'ORB_BREAKOUT'"
                     )
+                ddl_row = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='signals'"
+                ).fetchone()
+                if ddl_row and ddl_row[0] and "UNIQUE" in ddl_row[0].upper():
+                    conn.execute("ALTER TABLE signals RENAME TO signals_legacy_unique")
+                    conn.execute(
+                        """
+                        CREATE TABLE signals (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            symbol TEXT NOT NULL,
+                            direction TEXT NOT NULL,
+                            date_ist TEXT NOT NULL,
+                            signal_time_ist TEXT NOT NULL,
+                            entry_price REAL NOT NULL,
+                            stop_loss REAL NOT NULL,
+                            target_price REAL NOT NULL,
+                            risk_per_share REAL NOT NULL,
+                            reward_per_share REAL NOT NULL,
+                            atr REAL NOT NULL,
+                            vwap REAL NOT NULL,
+                            orb_high REAL NOT NULL,
+                            volume_ratio REAL NOT NULL,
+                            premarket_score REAL NOT NULL,
+                            catalyst TEXT NOT NULL,
+                            status TEXT NOT NULL DEFAULT 'OPEN',
+                            exit_price REAL,
+                            exit_time_ist TEXT,
+                            pnl_per_share REAL,
+                            r_multiple REAL,
+                            simulated_qty INTEGER NOT NULL DEFAULT 1,
+                            simulated_pnl REAL,
+                            setup_type TEXT NOT NULL DEFAULT 'ORB_BREAKOUT',
+                            created_at_ist TEXT NOT NULL
+                        )
+                        """
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO signals (
+                            id, symbol, direction, date_ist, signal_time_ist,
+                            entry_price, stop_loss, target_price,
+                            risk_per_share, reward_per_share, atr, vwap, orb_high,
+                            volume_ratio, premarket_score, catalyst, status,
+                            exit_price, exit_time_ist, pnl_per_share, r_multiple,
+                            simulated_qty, simulated_pnl, setup_type, created_at_ist
+                        )
+                        SELECT
+                            id, symbol, direction, date_ist, signal_time_ist,
+                            entry_price, stop_loss, target_price,
+                            risk_per_share, reward_per_share, atr, vwap, orb_high,
+                            volume_ratio, premarket_score, catalyst, status,
+                            exit_price, exit_time_ist, pnl_per_share, r_multiple,
+                            simulated_qty, simulated_pnl, setup_type, created_at_ist
+                        FROM signals_legacy_unique
+                        """
+                    )
+                    conn.execute("DROP TABLE signals_legacy_unique")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_signals_sym_date ON signals (symbol, date_ist)"
+                )
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS bot_kv_state (
@@ -215,7 +279,6 @@ class SignalDatabase:
                             premarket_score, catalyst, status,
                             simulated_qty, setup_type, created_at_ist
                         ) VALUES ({placeholders})
-                        ON CONFLICT (symbol, date_ist) DO NOTHING
                         RETURNING *
                         """,
                         values,
